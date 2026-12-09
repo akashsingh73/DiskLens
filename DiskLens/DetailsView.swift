@@ -269,7 +269,7 @@ struct DetailsView: View {
                      since: model.changes.map { Theme.shortDate($0.base.date) } ?? "the last scan",
                      sortOrder: $state.sortOrder, selection: $state.selection, scrollTarget: $state.scrollTarget,
                      open: { openItem($0) }, showContents: { showContents($0) },
-                     quickLook: { quickLook($0) }, trash: { trash($0) })
+                     quickLook: { quickLook($0) }, remove: { remove($0, deleting: $1) })
             .quickLookPreview($state.previewURL)
             .overlay(alignment: .bottom) {
                 // While a folder is still being read, how far that has got says more (sorting waits
@@ -325,8 +325,8 @@ struct DetailsView: View {
         return nil
     }
 
-    /// Moves the rows' items to the Trash, asking once for all of them.
-    private func trash(_ items: [DetailItem]) {
+    /// Moves the rows' items to the Trash, or deletes them at once, asking once for all of them.
+    private func remove(_ items: [DetailItem], deleting: Bool) {
         let wanted = items.compactMap { item -> AppModel.TrashItem? in
             if item.isFolder { return state.folderLookup[item.id].map(AppModel.TrashItem.folder) }
             return .file(path: item.id, size: item.size, allocated: item.allocated,
@@ -336,7 +336,7 @@ struct DetailsView: View {
             NSSound.beep()
             return
         }
-        model.trash(wanted)
+        if deleting { model.delete(wanted) } else { model.trash(wanted) }
     }
 
     /// Selects the file a search result asked for, once this folder's files are listed.
@@ -1023,7 +1023,8 @@ struct DetailsTable: NSViewRepresentable {
     let open: @MainActor (DetailItem) -> Void
     let showContents: @MainActor (DetailItem) -> Void
     let quickLook: @MainActor (DetailItem) -> Void
-    let trash: @MainActor ([DetailItem]) -> Void
+    /// Moves items to the Trash, or deletes them at once (true).
+    let remove: @MainActor ([DetailItem], Bool) -> Void
 
     /// The columns hidden with the header's menu.
     private static let hiddenColumnsKey = "detailsHiddenColumns"
@@ -1297,7 +1298,8 @@ struct DetailsTable: NSViewRepresentable {
             switch key {
             case .open: parent.open(rows[row])
             case .quickLook: parent.quickLook(rows[row])
-            case .trash: if let table { parent.trash(selectedItems(in: table)) }
+            case .trash: if let table { parent.remove(selectedItems(in: table), false) }
+            case .delete: if let table { parent.remove(selectedItems(in: table), true) }
             }
         }
 
@@ -1347,7 +1349,10 @@ struct DetailsTable: NSViewRepresentable {
                 })
                 menu.addItem(.separator())
                 menu.addItem(DetailsMenuItem.trash("Move \(SizeFormat.count(items.count, "Item")) to Trash…") {
-                    parent.trash(items)
+                    parent.remove(items, false)
+                })
+                menu.addItem(DetailsMenuItem.delete("Delete \(SizeFormat.count(items.count, "Item")) Immediately…") {
+                    parent.remove(items, true)
                 })
                 return
             }
@@ -1361,7 +1366,8 @@ struct DetailsTable: NSViewRepresentable {
             menu.addItem(DetailsMenuItem("Quick Look") { parent.quickLook(item) })
             menu.addItem(DetailsMenuItem("Copy Path") { FileActions.copyPath(item.id) })
             menu.addItem(.separator())
-            menu.addItem(DetailsMenuItem.trash("Move to Trash…") { parent.trash([item]) })
+            menu.addItem(DetailsMenuItem.trash("Move to Trash…") { parent.remove([item], false) })
+            menu.addItem(DetailsMenuItem.delete("Delete Immediately…") { parent.remove([item], true) })
         }
 
         private func saveHiddenColumns() {
@@ -1372,16 +1378,16 @@ struct DetailsTable: NSViewRepresentable {
     }
 }
 
-/// The table behind Details: Return opens the selected item, Space shows it in Quick Look, and
-/// ⌘⌫ moves the selected items to the Trash (asking first).
+/// The table behind Details: Return opens the selected item, Space shows it in Quick Look, ⌘⌫
+/// moves the selected items to the Trash and ⌥⌘⌫ deletes them at once (asking first).
 final class DetailsTableView: NSTableView {
-    enum Key { case open, quickLook, trash }
+    enum Key { case open, quickLook, trash, delete }
     var onKey: ((Key, Int) -> Void)?
 
     override func keyDown(with event: NSEvent) {
         let row = selectedRow
-        if row >= 0, KeyPress.isMoveToTrash(event) {
-            onKey?(.trash, row)
+        if row >= 0, let deleting = KeyPress.removal(event) {
+            onKey?(deleting ? .delete : .trash, row)
             return
         }
         if row >= 0, event.modifierFlags.intersection([.command, .option, .control]).isEmpty {
@@ -1400,12 +1406,17 @@ final class DetailsTableView: NSTableView {
     }
 }
 
-/// Keys that mean the same in Details and the folder tree.
+/// Keys that mean the same in Details, the folder tree and Top Files.
 enum KeyPress {
-    /// ⌘⌫, as in Finder.
-    static func isMoveToTrash(_ event: NSEvent) -> Bool {
-        event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command
-            && event.charactersIgnoringModifiers == "\u{7F}"
+    /// ⌘⌫ (false: move to the Trash) or ⌥⌘⌫ (true: delete at once), as in Finder; nil for any
+    /// other key.
+    static func removal(_ event: NSEvent) -> Bool? {
+        guard event.type == .keyDown, event.charactersIgnoringModifiers == "\u{7F}" else { return nil }
+        switch event.modifierFlags.intersection([.command, .option, .control, .shift]) {
+        case .command: return false
+        case [.command, .option]: return true
+        default: return nil
+        }
     }
 }
 
@@ -1424,6 +1435,14 @@ private final class DetailsMenuItem: NSMenuItem {
         let item = DetailsMenuItem(title, run: run)
         item.keyEquivalent = "\u{8}"
         item.keyEquivalentModifierMask = .command
+        return item
+    }
+
+    /// A Delete Immediately item, showing its shortcut (⌥⌘⌫).
+    static func delete(_ title: String, run: @escaping @MainActor () -> Void) -> DetailsMenuItem {
+        let item = DetailsMenuItem(title, run: run)
+        item.keyEquivalent = "\u{8}"
+        item.keyEquivalentModifierMask = [.command, .option]
         return item
     }
 

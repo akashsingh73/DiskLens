@@ -27,7 +27,7 @@ struct TreeOutline: NSViewRepresentable {
         // one clicked last.
         outline.allowsMultipleSelection = true
         outline.allowsEmptySelection = true
-        outline.onMoveToTrash = { [weak coordinator = context.coordinator] in coordinator?.trashSelection() }
+        outline.onRemove = { [weak coordinator = context.coordinator] deleting in coordinator?.removeSelection(deleting: deleting) }
         outline.dataSource = context.coordinator
         outline.delegate = context.coordinator
         outline.target = context.coordinator
@@ -266,6 +266,10 @@ struct TreeOutline: NSViewRepresentable {
             let trash = menu.addItem(withTitle: "Move to Trash…", action: #selector(moveToTrash(_:)), keyEquivalent: "\u{8}")
             trash.keyEquivalentModifierMask = .command
             trash.target = self
+            let delete = menu.addItem(withTitle: "Delete Immediately…", action: #selector(deleteImmediately(_:)),
+                                      keyEquivalent: "\u{8}")
+            delete.keyEquivalentModifierMask = [.command, .option]
+            delete.target = self
             return menu
         }
 
@@ -274,7 +278,7 @@ struct TreeOutline: NSViewRepresentable {
             return outline.item(atRow: outline.clickedRow) as? Node
         }
 
-        /// What Reveal, Copy Path and Move to Trash act on: every selected row when the one clicked
+        /// What Reveal, Copy Path, Move to Trash and Delete act on: every selected row when the one clicked
         /// is among them, as in Finder; otherwise the one clicked.
         private var clickedNodes: [Node] {
             guard let outline, outline.clickedRow >= 0 else { return [] }
@@ -294,6 +298,11 @@ struct TreeOutline: NSViewRepresentable {
             case #selector(moveToTrash(_:)):
                 let folders = nodes.filter(canTrash)
                 menuItem.title = folders.count > 1 ? "Move \(SizeFormat.count(folders.count, "Folder")) to Trash…" : "Move to Trash…"
+                return !folders.isEmpty && !model.isReadingTree
+            case #selector(deleteImmediately(_:)):
+                let folders = nodes.filter(canTrash)
+                menuItem.title = folders.count > 1 ? "Delete \(SizeFormat.count(folders.count, "Folder")) Immediately…"
+                                                   : "Delete Immediately…"
                 return !folders.isEmpty && !model.isReadingTree
             case #selector(revealInFinder(_:)):
                 menuItem.title = nodes.count > 1 ? "Reveal \(SizeFormat.count(nodes.count, "Item")) in Finder" : "Reveal in Finder"
@@ -347,33 +356,39 @@ struct TreeOutline: NSViewRepresentable {
         }
 
         @objc func moveToTrash(_ sender: Any?) {
-            trash(clickedNodes)
+            remove(clickedNodes, deleting: false)
         }
 
-        /// ⌘⌫: the selected folders go to the Trash (asking first).
-        func trashSelection() {
+        @objc func deleteImmediately(_ sender: Any?) {
+            remove(clickedNodes, deleting: true)
+        }
+
+        /// ⌘⌫: the selected folders go to the Trash; ⌥⌘⌫: they're deleted at once (asking first).
+        func removeSelection(deleting: Bool) {
             guard let outline else { return }
-            trash(outline.selectedRowIndexes.compactMap { outline.item(atRow: $0) as? Node })
+            remove(outline.selectedRowIndexes.compactMap { outline.item(atRow: $0) as? Node }, deleting: deleting)
         }
 
-        private func trash(_ nodes: [Node]) {
+        private func remove(_ nodes: [Node], deleting: Bool) {
             let folders = nodes.filter(canTrash)
             guard !folders.isEmpty else {
                 NSSound.beep()
                 return
             }
-            model.trash(folders.map(AppModel.TrashItem.folder))
+            let items = folders.map(AppModel.TrashItem.folder)
+            if deleting { model.delete(items) } else { model.trash(items) }
         }
     }
 }
 
-/// The tree's outline view: ⌘⌫ moves the selected folders to the Trash, as in Finder.
+/// The tree's outline view: ⌘⌫ moves the selected folders to the Trash and ⌥⌘⌫ deletes them
+/// at once, as in Finder (asking first).
 final class TreeOutlineView: NSOutlineView {
-    var onMoveToTrash: (() -> Void)?
+    var onRemove: ((_ deleting: Bool) -> Void)?
 
     override func keyDown(with event: NSEvent) {
-        if KeyPress.isMoveToTrash(event), let onMoveToTrash {
-            onMoveToTrash()
+        if let deleting = KeyPress.removal(event), let onRemove {
+            onRemove(deleting)
             return
         }
         super.keyDown(with: event)

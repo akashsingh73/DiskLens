@@ -55,10 +55,10 @@ struct CommandBar: View {
                 model.goUp()
             }
 
-            if let what = model.trashingWhat {
+            if let text = model.busyText {
                 ProgressView()
                     .controlSize(.small)
-                Text("Moving \(what) to the Trash…")
+                Text(text)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

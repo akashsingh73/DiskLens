@@ -206,6 +206,8 @@ struct TreemapView: View {
                             Divider()
                             Button("Move to Trash…", role: .destructive) { model.trash(node: target) }
                                 .disabled(target.pending || target.otherVolume || model.isReadingTree)
+                            Button("Delete Immediately…", role: .destructive) { model.delete([.folder(target)]) }
+                                .disabled(target.pending || target.otherVolume || model.isReadingTree)
                         }
                     }
                 }

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import Charts
 import QuickLook
@@ -228,8 +229,10 @@ struct TopFilesView: View {
                 Button("Copy Paths") { FileActions.copyText(paths.map(PathDisplay.friendly).joined(separator: "\n")) }
                 Divider()
                 Button("Move \(SizeFormat.count(files.count, "File")) to Trash…", role: .destructive) {
-                    model.trash(files.map { .file(path: $0.path, size: $0.size, allocated: $0.allocated,
-                                                  modified: $0.modified, uncountedLink: nil) })
+                    remove(ids, deleting: false)
+                }
+                Button("Delete \(SizeFormat.count(files.count, "File")) Immediately…", role: .destructive) {
+                    remove(ids, deleting: true)
                 }
             } else if let path = ids.first, let file = result.topFiles.first(where: { $0.path == path }) {
                 Button("Reveal in Finder") { FileActions.reveal(file.path) }
@@ -240,15 +243,28 @@ struct TopFilesView: View {
                     if let folder = result.root.descendant(atPath: file.folder) { model.navigate(to: folder) }
                 }
                 Divider()
-                Button("Move to Trash…", role: .destructive) {
-                    model.trashFile(path: file.path, size: file.size, allocated: file.allocated,
-                                    modified: file.modified)
-                }
+                Button("Move to Trash…", role: .destructive) { remove([file.path], deleting: false) }
+                Button("Delete Immediately…", role: .destructive) { remove([file.path], deleting: true) }
             }
         } primaryAction: { ids in
             FileActions.reveal(result.topFiles.map(\.path).filter { ids.contains($0) })
         }
         .quickLookPreview($state.previewURL)
+        // ⌘⌫ and ⌥⌘⌫ for the selected files, as in Details and the folder tree.
+        .background(RemovalKeys { deleting in remove(state.selection, deleting: deleting) })
+    }
+
+    /// Moves the files to the Trash, or deletes them at once, asking once for all of them.
+    private func remove(_ ids: Set<TopFile.ID>, deleting: Bool) {
+        let items = result.topFiles.filter { ids.contains($0.path) }.map {
+            AppModel.TrashItem.file(path: $0.path, size: $0.size, allocated: $0.allocated, modified: $0.modified,
+                                    uncountedLink: nil)
+        }
+        guard !items.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        if deleting { model.delete(items) } else { model.trash(items) }
     }
 
     /// Where a file sits inside the scan, short enough for one line:
@@ -703,4 +719,63 @@ final class HistoryState: ObservableObject {
 final class ChangesState: ObservableObject {
     @Published var selection = Set<FolderChange.ID>()
     @Published var sortOrder = [KeyPathComparator(\FolderChange.amount, order: .reverse)]
+}
+
+// MARK: - ⌘⌫ for SwiftUI tables
+
+/// ⌘⌫ (move to the Trash) and ⌥⌘⌫ (delete at once) for a SwiftUI table, which has no way of its
+/// own to hear them: put behind the table (`.background`), it watches the window's keys and acts
+/// only while that table has the keyboard focus.
+struct RemovalKeys: NSViewRepresentable {
+    let action: @MainActor (_ deleting: Bool) -> Void
+
+    func makeNSView(context: Context) -> RemovalKeysView {
+        let view = RemovalKeysView()
+        view.action = action
+        return view
+    }
+
+    func updateNSView(_ view: RemovalKeysView, context: Context) {
+        view.action = action
+    }
+}
+
+final class RemovalKeysView: NSView {
+    var action: (@MainActor (Bool) -> Void)?
+    private var monitor: Any?
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil, monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let handled: Bool = MainActor.assumeIsolated {
+                guard let self, let deleting = KeyPress.removal(event), event.window === self.window,
+                      self.tableHasFocus else { return false }
+                self.action?(deleting)
+                return true
+            }
+            return handled ? nil : event
+        }
+    }
+
+    /// The table this view sits behind has the keyboard focus: the window's first responder is a
+    /// table whose scroll view is where this view is.
+    var tableHasFocus: Bool {
+        guard let window, let table = window.firstResponder as? NSTableView,
+              let scroll = table.enclosingScrollView else { return false }
+        let mine = convert(bounds, to: nil)
+        let theirs = scroll.convert(scroll.bounds, to: nil)
+        return mine.contains(CGPoint(x: theirs.midX, y: theirs.midY))
+    }
+
+    /// Never in the way of clicks.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

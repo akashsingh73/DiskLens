@@ -52,7 +52,7 @@ enum Suggestions {
             case .backups: return "Backups Finder made of your devices. Old ones are easy to forget; check before removing."
             case .docker: return "Docker Desktop's images, containers and volumes. Quit Docker first; it starts empty."
             case .installers: return "Installers for macOS, left from an upgrade or downloaded. The App Store can download them again."
-            case .trash: return "Things you already deleted. Empty the Trash in Finder to free this space."
+            case .trash: return "Things you moved to the Trash. They take space until it's emptied: empty it here or in Finder."
             }
         }
 
@@ -149,11 +149,26 @@ enum Suggestions {
                     break
                 }
             }
+            if kind == .trash, let trash = driveTrash(in: root) { nodes.append(trash) }
             suggest(kind, nodes)
         }
         suggest(.nodeModules, nodeModules(in: root))
         suggest(.installers, installers(in: root))
         return found.sorted { $0.allocated > $1.allocated }
+    }
+
+    /// The Trash of the drive a scan is of, if the scan holds it and it isn't empty. Each drive in
+    /// /Volumes keeps what was moved to the Trash from it in a folder of its own,
+    /// `.Trashes/<user id>`, taking the drive's space until the Trash is emptied.
+    static func driveTrash(in root: Node, user: uid_t = getuid()) -> Node? {
+        guard let rootPath = root.rootPath else { return nil }
+        let components = (rootPath as NSString).pathComponents
+        guard components.count >= 3, components[1] == "Volumes" else { return nil }
+        let path = NSString.path(withComponents: Array(components.prefix(3))) + "/.Trashes/\(user)"
+        // Checked by what it holds: on exFAT drives even an empty folder takes space.
+        guard let node = root.descendant(atPath: path), node !== root, node.kind == .directory,
+              node.fileCount > 0 || node.folderCount > 0 else { return nil }
+        return node
     }
 
     /// The macOS installers in /Applications ("Install macOS Sequoia.app"), largest first.
@@ -276,13 +291,19 @@ struct SuggestionsView: View {
                         summary(scanTotal: scanTotal)
                         ForEach(state.items) { suggestion in
                             SuggestionRow(suggestion: suggestion, scanTotal: scanTotal, settings: settings,
-                                          listLimit: Self.listLimit, show: show) { node in
-                                if suggestion.kind.trashesContents {
-                                    model.trashContents(of: node, advice: "Apps make their caches again as needed; quit them first.")
-                                } else {
-                                    model.trash(node: node)
-                                }
-                            }
+                                          listLimit: Self.listLimit, show: show,
+                                          trash: { node in
+                                              if suggestion.kind.trashesContents {
+                                                  model.trashContents(of: node, advice: "Apps make their caches again as needed; quit them first.")
+                                              } else {
+                                                  model.trash(node: node)
+                                              }
+                                          },
+                                          trashAll: { nodes in model.trash(nodes.map(AppModel.TrashItem.folder)) },
+                                          empty: { node in
+                                              let drive = FileActions.externalDrive(of: node.path)
+                                              model.deleteContents(of: node, naming: drive.map { "the Trash on “\($0)”" } ?? "the Trash")
+                                          })
                         }
                     }
                 }
@@ -322,6 +343,10 @@ private struct SuggestionRow: View {
     let listLimit: Int
     let show: @MainActor (Node) -> Void
     let trash: @MainActor (Node) -> Void
+    /// Several folders of a group (every node_modules folder) to the Trash at once.
+    let trashAll: @MainActor ([Node]) -> Void
+    /// Deletes what's in a Trash at once.
+    let empty: @MainActor (Node) -> Void
     @StateObject private var disclosure = DisclosureState()
 
     var body: some View {
@@ -382,6 +407,10 @@ private struct SuggestionRow: View {
                 Button { FileActions.open(node.path) } label: {
                     Label("Open Trash", systemImage: "arrow.up.forward.app")
                 }
+                Button(role: .destructive) { empty(node) } label: {
+                    Label("Empty Trash…", systemImage: "trash.slash")
+                }
+                .help("Deletes everything in this Trash at once. It can't be put back.")
             } else {
                 Button { FileActions.reveal(node.path) } label: {
                     Label("Reveal in Finder", systemImage: "magnifyingglass")
@@ -406,20 +435,29 @@ private struct SuggestionRow: View {
         let nodes = suggestion.nodes
         let place = suggestion.kind.placeName
         return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                disclosure.expanded.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.right")
-                        .imageScale(.small)
-                        .rotationEffect(.degrees(disclosure.expanded ? 90 : 0))
-                    Text(disclosure.expanded ? "Hide the \(place)s" : "Show the \(SizeFormat.count(nodes.count, place))")
+            HStack(spacing: 12) {
+                Button {
+                    disclosure.expanded.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.right")
+                            .imageScale(.small)
+                            .rotationEffect(.degrees(disclosure.expanded ? 90 : 0))
+                        Text(disclosure.expanded ? "Hide the \(place)s" : "Show the \(SizeFormat.count(nodes.count, place))")
+                    }
+                    .foregroundStyle(.tint)
+                    .contentShape(Rectangle())
                 }
-                .foregroundStyle(.tint)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .font(.callout)
+                if suggestion.kind.canTrash {
+                    // One question for all of them, rather than one per folder.
+                    Button(role: .destructive) { trashAll(nodes) } label: {
+                        Label("Move All to Trash…", systemImage: "trash")
+                    }
+                    .controlSize(.small)
+                }
             }
-            .buttonStyle(.plain)
-            .font(.callout)
 
             if disclosure.expanded {
                 VStack(spacing: 0) {

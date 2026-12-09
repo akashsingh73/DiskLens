@@ -346,22 +346,23 @@ enum FileActions {
         pasteboard.setString(text, forType: .string)
     }
 
-    // MARK: Moving to the Trash
+    // MARK: Moving to the Trash, or deleting
 
     /// The folders macOS makes in a home folder. It doesn't let most of them be deleted, and
     /// moving one to the Trash is never what cleaning up means: what's inside them goes instead.
     nonisolated private static let homeFolders: Set<String> = ["Desktop", "Documents", "Downloads", "Library", "Movies",
                                                     "Music", "Pictures", "Public"]
 
-    /// Whether DiskLens refuses to move `path` to the Trash, decided from the path alone (no disk).
+    /// Whether DiskLens refuses to move `path` to the Trash or delete it, decided from the path
+    /// alone (no disk).
     nonisolated static func isProtected(_ path: String) -> Bool {
         refusal(for: path) != nil
     }
 
-    /// Why DiskLens won't move `path` to the Trash, decided from the path alone (no disk); nil if
-    /// it will. The system, the top of any disk, the home folder and the folders holding it, the
-    /// folders macOS makes in it, and the folders holding all of iCloud Drive or of a cloud storage
-    /// account, which would take everything in them off every device.
+    /// Why DiskLens won't move `path` to the Trash or delete it, decided from the path alone (no
+    /// disk); nil if it will. The system, the top of any disk, the home folder and the folders
+    /// holding it, the folders macOS makes in it, and the folders holding all of iCloud Drive or of
+    /// a cloud storage account, which would take everything in them off every device.
     nonisolated static func refusal(for path: String) -> String? {
         let friendly = PathDisplay.friendly(path)
         let home = NSHomeDirectory()
@@ -379,20 +380,20 @@ enum FileActions {
         }
         guard inHome.count >= 2, inHome[0] == "Library" else { return nil }
         if inHome[1] == "Mobile Documents", inHome.count <= 3 {
-            return "It holds everything in iCloud Drive, or an app's documents in iCloud: moving it to the Trash would remove them from all your devices. Delete things inside it instead."
+            return "It holds everything in iCloud Drive, or an app's documents in iCloud: removing it would take them off all your devices. Delete things inside it instead."
         }
         // An account's folder, and Google Drive's "My Drive" and "Shared drives" in it.
         if inHome[1] == "CloudStorage",
            inHome.count <= 3 || (inHome.count == 4 && inHome[2].hasPrefix("GoogleDrive-")) {
-            return "It holds everything in a cloud storage account: moving it to the Trash would remove all of it there too. Delete things inside it instead."
+            return "It holds everything in a cloud storage account: removing it would remove all of it there too. Delete things inside it instead."
         }
         return nil
     }
 
-    /// Why macOS won't let `path` go to the Trash, if it won't: a "deny delete" rule on it (macOS
-    /// puts one on ~/Library/Caches and other folders it makes), a lock, or a folder that can't be
-    /// changed (the one it's in, or itself: a folder moving keeps a link to where it is). Reads the
-    /// disk, so not on the main thread.
+    /// Why macOS won't let `path` go, if it won't: a "deny delete" rule on it (macOS puts one on
+    /// ~/Library/Caches and other folders it makes), a lock, or a folder that can't be changed (the
+    /// one it's in, or itself: a folder moving keeps a link to where it is). Reads the disk, so not
+    /// on the main thread.
     nonisolated static func refusalOnDisk(_ path: String) -> String? {
         var st = stat()
         guard lstat(path, &st) == 0 else { return nil }     // gone already: moving it says so
@@ -403,7 +404,7 @@ enum FileActions {
         let folder = (path as NSString).deletingLastPathComponent
         let isFolder = (st.st_mode & S_IFMT) == S_IFDIR
         if access(folder, W_OK | X_OK) != 0 || (isFolder && access(path, W_OK) != 0) {
-            return "You don't have permission to change it or the folder it's in. Finder can move it after asking for an administrator's password."
+            return "You don't have permission to change it or the folder it's in. Finder can do it after asking for an administrator's password."
         }
         return nil
     }
@@ -425,9 +426,9 @@ enum FileActions {
         return false
     }
 
-    /// The cloud service keeping `path` ("iCloud Drive", "Google Drive"), if one does: moving it to
-    /// the Trash removes it there too, on every device. Reads the disk (for iCloud's Desktop and
-    /// Documents folders), so not on the main thread.
+    /// The cloud service keeping `path` ("iCloud Drive", "Google Drive"), if one does: removing it
+    /// removes it there too, on every device. Reads the disk (for iCloud's Desktop and Documents
+    /// folders), so not on the main thread.
     nonisolated static func cloudService(of path: String) -> String? {
         let friendly = PathDisplay.friendly(path)
         let library = NSHomeDirectory() + "/Library/"
@@ -445,7 +446,16 @@ enum FileActions {
         return values?.isUbiquitousItem == true ? "iCloud Drive" : nil
     }
 
-    /// What the disk says about something to move to the Trash.
+    /// The name of the drive in /Volumes holding `path` ("Backup" for /Volumes/Backup/Old), if one
+    /// does. Its Trash is a folder on that drive: what goes there takes the drive's space until
+    /// the Trash is emptied.
+    nonisolated static func externalDrive(of path: String) -> String? {
+        let components = (PathDisplay.friendly(path) as NSString).pathComponents
+        guard components.count > 3, components[1] == "Volumes" else { return nil }
+        return components[2]
+    }
+
+    /// What the disk says about something to move to the Trash or delete.
     struct TrashCheck: Sendable {
         /// Why it can't go, if it can't.
         let refusal: String?
@@ -455,8 +465,8 @@ enum FileActions {
         let link: FileKey?
     }
 
-    /// Looks `path` up before it goes to the Trash. `findLink`: a file whose hard links matter.
-    /// Reads the disk, so not on the main thread.
+    /// Looks `path` up before it goes. `findLink`: a file whose hard links matter. Reads the disk,
+    /// so not on the main thread.
     nonisolated static func check(_ path: String, findLink: Bool) -> TrashCheck {
         if let reason = refusal(for: path) ?? refusalOnDisk(path) {
             return TrashCheck(refusal: reason, cloud: nil, link: nil)
@@ -466,99 +476,201 @@ enum FileActions {
         return TrashCheck(refusal: nil, cloud: cloudService(of: path), link: link)
     }
 
-    /// What to ask before moving things to the Trash.
-    struct TrashQuestion {
+    /// What to ask before moving things to the Trash, or deleting them.
+    struct RemovalQuestion: Sendable {
+        /// Delete them at once, rather than move them to the Trash.
+        var deleting = false
         let names: [String]
-        /// Set when the items are everything in this folder.
+        /// Set when the items are everything in one folder: how to name it ("“Caches”", "the Trash
+        /// on “Backup”").
         var container: String?
         let sizeText: String
-        /// Hard links whose file is still in another place: moving them frees nothing.
+        /// Hard links whose file is still in another place: removing them frees nothing.
         var freesNothing = false
-        /// How many of the items asked for can't be moved, and stay.
+        /// How many of the items asked for can't go, and stay.
         var left = 0
         /// The cloud services keeping some of them.
         var cloud: [String] = []
+        /// The drive in /Volumes holding them all, if one does (see `externalDrive(of:)`).
+        var drive: String?
         var advice: String?
     }
 
-    /// Asks before moving things to the Trash.
-    static func confirmTrash(_ question: TrashQuestion) -> Bool {
-        let one = question.names.count == 1 && question.container == nil
+    /// The words of a question: its title, what it says, and its button.
+    struct Wording: Equatable, Sendable {
+        let title: String
+        let message: String
+        let button: String
+        /// A third button, "Delete Immediately…", for things on a drive whose Trash keeps them there.
+        let offersDelete: Bool
+    }
+
+    /// What `ask` says, decided apart from showing it so it can be tested.
+    nonisolated static func wording(for question: RemovalQuestion) -> Wording {
+        let single = question.names.count == 1                  // "it", not "they"
+        let one = single && question.container == nil          // the title names it
+        let deleting = question.deleting
         var lines: [String] = []
         if question.freesNothing {
-            lines.append(one
+            lines.append(single
                 ? "It's a hard link: the same file is also in another place, so this frees no space."
                 : "They're hard links: the same files are also in other places, so this frees no space.")
-        } else if let container = question.container {
-            _ = container
+        } else if question.container != nil {
             lines.append("That's \(SizeFormat.count(question.names.count, "item")), \(question.sizeText) in all.")
         } else {
-            lines.append(one ? "It takes \(question.sizeText)." : "They take \(question.sizeText).")
+            lines.append(single ? "It takes \(question.sizeText)." : "They take \(question.sizeText).")
         }
         if let advice = question.advice { lines.append(advice) }
         if let service = question.cloud.first {
             let all = question.cloud.count == question.names.count
-            lines.append(one ? "It's in \(service): moving it to the Trash removes it from \(service) on all your devices too."
-                         : all ? "They're in \(service): moving them to the Trash removes them from \(service) on all your devices too."
-                         : "Some are in \(service): moving them to the Trash removes them from \(service) on all your devices too.")
+            let doing = deleting ? "deleting" : "moving"
+            let away = deleting ? "" : " to the Trash"
+            lines.append(single ? "It's in \(service): \(doing) it\(away) removes it from \(service) on all your devices too."
+                         : all ? "They're in \(service): \(doing) them\(away) removes them from \(service) on all your devices too."
+                         : "Some are in \(service): \(doing) them\(away) removes them from \(service) on all your devices too.")
         }
         if question.left > 0 {
-            lines.append("\(SizeFormat.count(question.left, "item")) that can't be moved stay\(question.left == 1 ? "s" : "") where \(question.left == 1 ? "it is" : "they are").")
+            let done = deleting ? "deleted" : "moved"
+            lines.append("\(SizeFormat.count(question.left, "item")) that can't be \(done) stay\(question.left == 1 ? "s" : "") where \(question.left == 1 ? "it is" : "they are").")
         }
-        lines.append(one ? "You can put it back from the Trash until you empty it."
-                     : "You can put them back from the Trash until you empty it.")
-
-        let alert = NSAlert()
-        if let container = question.container {
-            alert.messageText = "Move everything in “\(container)” to the Trash?"
+        let offersDelete = !deleting && question.drive != nil && !question.freesNothing
+        if deleting {
+            // Everything in a folder: what's in a Trash, emptied. Saying it skips the Trash would be odd there.
+            lines.append(question.container != nil ? "It's all deleted at once. You can't undo this."
+                         : single ? "It's deleted at once, without going to the Trash. You can't undo this."
+                         : "They're deleted at once, without going to the Trash. You can't undo this.")
         } else {
-            alert.messageText = one ? "Move “\(question.names[0])” to the Trash?"
-                : "Move \(SizeFormat.count(question.names.count, "item")) to the Trash?"
+            if let drive = question.drive, offersDelete {
+                lines.append("The Trash keeps \(single ? "it" : "them") on “\(drive)” until you empty it, so the space doesn't come back until then. Delete Immediately frees it at once.")
+            }
+            lines.append(single ? "You can put it back with Edit ▸ Undo (⌘Z), or from the Trash until you empty it."
+                         : "You can put them back with Edit ▸ Undo (⌘Z), or from the Trash until you empty it.")
         }
-        alert.informativeText = lines.joined(separator: " ")
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Move to Trash")
-        alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
+
+        let title: String
+        if let container = question.container {
+            title = deleting ? "Delete everything in \(container) immediately?" : "Move everything in \(container) to the Trash?"
+        } else if one {
+            title = deleting ? "Delete “\(question.names[0])” immediately?" : "Move “\(question.names[0])” to the Trash?"
+        } else {
+            let count = SizeFormat.count(question.names.count, "item")
+            title = deleting ? "Delete \(count) immediately?" : "Move \(count) to the Trash?"
+        }
+        return Wording(title: title, message: lines.joined(separator: " "),
+                       button: deleting ? "Delete" : "Move to Trash", offersDelete: offersDelete)
     }
 
-    /// Says why nothing was moved: every item asked for is one that can't go.
-    static func explainRefusal(_ refused: [(name: String, reason: String)]) {
+    /// The answer to `ask`.
+    enum RemovalAnswer {
+        case go
+        /// "Delete Immediately…" instead of the Trash (asked about again before anything goes).
+        case deleteInstead
+        case cancel
+    }
+
+    /// Asks before moving things to the Trash, or deleting them. Return never deletes: the Delete
+    /// button has to be clicked.
+    static func ask(_ question: RemovalQuestion) -> RemovalAnswer {
+        let wording = wording(for: question)
+        let alert = NSAlert()
+        alert.messageText = wording.title
+        alert.informativeText = wording.message
+        alert.alertStyle = .warning
+        let go = alert.addButton(withTitle: wording.button)
+        alert.addButton(withTitle: "Cancel")
+        if question.deleting {
+            go.hasDestructiveAction = true
+            go.keyEquivalent = ""
+        } else if wording.offersDelete {
+            alert.addButton(withTitle: "Delete Immediately…").hasDestructiveAction = true
+        }
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .go
+        case .alertThirdButtonReturn: return .deleteInstead
+        default: return .cancel
+        }
+    }
+
+    /// Says why nothing was moved or deleted: every item asked for is one that can't go.
+    static func explainRefusal(_ refused: [(name: String, reason: String)], deleting: Bool) {
         guard let first = refused.first else { return }
         let alert = NSAlert()
         if refused.count == 1 {
-            alert.messageText = "DiskLens won't move “\(first.name)” to the Trash."
+            alert.messageText = deleting ? "DiskLens won't delete “\(first.name)”."
+                                         : "DiskLens won't move “\(first.name)” to the Trash."
             alert.informativeText = first.reason
         } else {
-            alert.messageText = "DiskLens won't move these \(refused.count) items to the Trash."
+            alert.messageText = deleting ? "DiskLens won't delete these \(refused.count) items."
+                                         : "DiskLens won't move these \(refused.count) items to the Trash."
             alert.informativeText = "“\(first.name)”: \(first.reason)"
         }
         alert.alertStyle = .informational
         alert.runModal()
     }
 
-    /// Says what couldn't be moved to the Trash after all, and why (the first reason, of several).
-    static func explainFailures(_ failed: [(name: String, error: any Error)]) {
+    /// Says what couldn't be moved to the Trash, deleted, or put back after all, and why (the
+    /// first reason, of several).
+    static func explainFailures(_ failed: [(name: String, error: any Error)], doing: String) {
         guard let first = failed.first else { return }
         if failed.count == 1 {
             NSAlert(error: first.error).runModal()
             return
         }
         let alert = NSAlert()
-        alert.messageText = "\(failed.count) items couldn't be moved to the Trash."
+        alert.messageText = "\(failed.count) items couldn't be \(doing)."
         alert.informativeText = "“\(first.name)”: \(first.error.localizedDescription)"
         alert.alertStyle = .warning
         alert.runModal()
     }
 
-    /// Moves an item to the Trash (never deletes outright); the error if it can't. Reads the disk,
-    /// so not on the main thread.
-    nonisolated static func moveToTrash(_ path: String) -> (any Error)? {
+    /// A reason something couldn't be done, in words to show.
+    struct Failure: LocalizedError, Sendable {
+        let errorDescription: String?
+        init(_ text: String) { errorDescription = text }
+    }
+
+    /// Moves an item to the Trash (never deletes outright): where it is in the Trash now (for
+    /// Undo), or why it couldn't go. Reads the disk, so not on the main thread.
+    nonisolated static func moveToTrash(_ path: String) -> Result<String?, any Error> {
         do {
-            try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
-            return nil
+            var trashed: NSURL?
+            try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: &trashed)
+            return .success(trashed?.path)
         } catch {
             Log.files.error("Couldn't move to Trash: \(path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return .failure(error)
+        }
+    }
+
+    /// Deletes an item at once, without the Trash; why not, if it can't. A folder that can't be
+    /// deleted may be partly gone: what it held that could go, went. Reads the disk, so not on the
+    /// main thread.
+    nonisolated static func deleteImmediately(_ path: String) -> (any Error)? {
+        do {
+            try FileManager.default.removeItem(atPath: path)
+            return nil
+        } catch {
+            Log.files.error("Couldn't delete: \(path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return error
+        }
+    }
+
+    /// Moves an item back from the Trash to where it was (Undo); why not, if it can't. Reads the
+    /// disk, so not on the main thread.
+    nonisolated static func putBack(_ trashed: String, to original: String) -> (any Error)? {
+        let name = (original as NSString).lastPathComponent
+        var st = stat()
+        if lstat(original, &st) == 0 {
+            return Failure("“\(name)” can't be put back: there's already an item with that name where it was.")
+        }
+        guard lstat(trashed, &st) == 0 else {
+            return Failure("“\(name)” isn't in the Trash any more.")
+        }
+        do {
+            try FileManager.default.moveItem(atPath: trashed, toPath: original)
+            return nil
+        } catch {
+            Log.files.error("Couldn't put back: \(original, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return error
         }
     }

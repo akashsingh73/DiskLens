@@ -96,22 +96,30 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
   DerivedData, Archives, Device Support (for iPhones, Apple Watches and other devices) and simulators, Simulator's
   caches, your Caches (and Homebrew's), what npm, Gradle, Maven and Cargo downloaded, other command-line tools'
   caches (`~/.cache`), every project's `node_modules` (grouped, with a count), iPhone and iPad backups, Docker's
-  data, macOS installers in Applications, and the Trash. Each says why it's usually safe to remove, with buttons to
-  reveal it in Finder, show it in DiskLens, or move it to the Trash. For Caches, what's inside goes to the Trash
-  (macOS keeps the folder itself). `node_modules` folders inside apps, editor extensions, `Library` folders and
-  other tools' folders are left out.
+  data, macOS installers in Applications, and the Trash: yours, or, for a scan of a drive in `/Volumes`, the drive's
+  own (`.Trashes`), where what was moved to the Trash from that drive stays, taking its space, until it's emptied.
+  Each says why it's usually safe to remove, with buttons to reveal it in Finder, show it in DiskLens, or move it to
+  the Trash. Groups of places (every `node_modules`, Device Support, installers) also have **Move All to Trash…**,
+  one question for all of them; a Trash has **Empty Trash…**, which deletes what's in it at once. For Caches, what's
+  inside goes to the Trash (macOS keeps the folder itself). `node_modules` folders inside apps, editor extensions,
+  `Library` folders and other tools' folders are left out.
 - **Search** (⌘F): find folders and files by name anywhere in the scan, largest first, with where each one is.
   Folders and Top Files show up as you type; other files turn up as DiskLens reads the scanned folders again in the
   background (a scan keeps only folder totals, not every file). Choose a result to go there.
 - **Recent scans** on the start screen, to scan a folder again with one click.
-- **Clean up safely**: right-click anything to reveal it in Finder, open it, Quick Look it, copy its path, or move it
-  to the Trash (⌘⌫ in the folder tree and Details). Select several in the folder tree, Details or Top Files (⌘-click
-  or ⇧-click) to do it to all of them at once. DiskLens always asks first, says how much space that frees, and never
-  deletes outright. It refuses system folders, your home folder and the folders macOS keeps in it (Documents, Library
-  and the rest), the folders holding all of iCloud Drive or a cloud storage account, and anything macOS won't let go
-  (locked, or with a "deny delete" rule like `~/Library/Caches`), saying why before it asks. For something in iCloud
-  Drive, Google Drive, Dropbox or OneDrive, it warns that the Trash takes it off your other devices too. Every view
-  updates without a rescan.
+- **Clean up safely**: right-click anything to reveal it in Finder, open it, Quick Look it, copy its path, move it
+  to the Trash (⌘⌫), or delete it immediately, without the Trash (⌥⌘⌫), in the folder tree, Details, the treemap and
+  Top Files. Select several in the folder tree, Details or Top Files (⌘-click or ⇧-click) to do it to all of them at
+  once. DiskLens always asks first and says how much space that frees; Return never deletes (the Delete button has
+  to be clicked). **Edit ▸ Undo (⌘Z)** puts what went to the Trash back where it was, and DiskLens reads it again.
+  A drive in `/Volumes` keeps its own Trash on the drive, so what goes there still takes the drive's space until
+  the Trash is emptied: for something on a drive, the question says so and offers Delete Immediately instead.
+  DiskLens refuses system folders, your home folder and the folders macOS keeps in it (Documents, Library and the
+  rest), the folders holding all of iCloud Drive or a cloud storage account, and anything macOS won't let go (locked,
+  or with a "deny delete" rule like `~/Library/Caches`), saying why before it asks. For something in iCloud Drive,
+  Google Drive, Dropbox or OneDrive, it warns that removing it takes it off your other devices too. Every view
+  updates without a rescan; a folder that could only partly be deleted (something in it is locked) is read again,
+  so the scan shows what's left.
 
 ![The Chart view: a donut of a folder's largest items with a legend](docs/chart.jpg)
 
@@ -131,7 +139,9 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
 | Switch views | ⌘1 Details, ⌘2 Treemap, ⌘3 Chart, ⌘4 File Types, ⌘5 Top Files, ⌘6 Ages, ⌘7 History, ⌘8 Suggestions |
 | Preview a file | Select it in Details and press Space |
 | Select several items | ⌘-click or ⇧-click in the folder tree, Details or Top Files |
-| Move to the Trash | Right-click ▸ Move to Trash… (in the tree, Details, the treemap or Top Files), or select it in the tree or Details and press ⌘⌫; DiskLens asks first |
+| Move to the Trash | Right-click ▸ Move to Trash… (in the tree, Details, the treemap or Top Files), or select it in the tree, Details or Top Files and press ⌘⌫; DiskLens asks first |
+| Delete without the Trash | Right-click ▸ Delete Immediately…, or ⌥⌘⌫; DiskLens asks first, and it can't be undone |
+| Put back what went to the Trash | Edit ▸ Undo (⌘Z): the last move to the Trash first, then the ones before it |
 | Show sizes, file counts or % of parent | The On Disk / Size / Files / % switch above the folder tree, with the unit menu beside it |
 | Make the tree wider or narrower | Drag the divider between the tree and the views |
 | Change bar colours, unit system, treemap detail | DiskLens ▸ Settings (⌘,) |
@@ -200,8 +210,10 @@ bash test.sh
 It first checks that the code compiles cleanly in the Swift 6 language mode, then builds a small folder tree in a
 temporary folder (hard links, symbolic links, a sparse file, unreadable folders, an old file), scans it, and checks
 the results, including against `du`. It also checks which folders DiskLens refuses to move to the Trash (with a
-lock and a "deny delete" rule on folders of its own), and scans a small exFAT disk image it makes with `hdiutil`
-(skipped where `hdiutil` can't make one). To compare real folders with `du` too, name them:
+lock and a "deny delete" rule on folders of its own), what the questions before moving or deleting say, that a
+scan matches a new one after things are put back from the Trash or only partly deleted, and, on small exFAT disk
+images it makes with `hdiutil` (skipped where `hdiutil` can't make one), scanning, the drive's own Trash, Undo and
+deleting at once. To compare real folders with `du` too, name them:
 `bash test.sh /Applications`. It needs only the Command Line Tools.
 
 A few rules keep DiskLens stable; please keep to them:
@@ -235,8 +247,14 @@ A few rules keep DiskLens stable; please keep to them:
   (`FileLock`), so copies saving at the same moment keep each other's scans, and each copy shows the others'.
 - **Never wait on the cloud during a scan**: scan and search threads run with cloud fetching turned off
   (`CloudFiles`).
-- **Moving several things to the Trash** updates the scan in a set order (links counted elsewhere, then folders,
-  then files), so a file with hard links in several of them stays counted once (`AppModel.trash`).
+- **Moving several things to the Trash** (or deleting them) updates the scan in a set order (links counted
+  elsewhere, then folders, then files), so a file with hard links in several of them stays counted once
+  (`AppModel.remove`).
+- **Undo puts things back the way a scan finds them**: files go back into their folder at once, counted as a scan
+  counts them; folders come back as placeholders read again in the background (`ScanResult.addFolder`,
+  `ScanEngine.readAgain`), as folders in the cloud are. A file whose last link in the scan goes is forgotten by the
+  hard-link registry, so it counts again when it comes back. Undo stays in the Edit menu across rescans, as in
+  Finder: what's in the Trash can still go back.
 - **One version number**: the version and build number are set in the Xcode project (`MARKETING_VERSION`,
   `CURRENT_PROJECT_VERSION`; in Xcode, the DiskLens target ▸ General ▸ Identity). `build.sh` reads them from there.
 - **Big folders stay responsive**: Details and the folder tree are AppKit tables, which only make the rows on
@@ -259,7 +277,7 @@ A few rules keep DiskLens stable; please keep to them:
 | File | What it does |
 | --- | --- |
 | `build.sh`, `test.sh` | Build (and install) the app, numbered as in the Xcode project; run the tests |
-| `Tests/DiskLensTests.swift`, `TrashTests.swift`, `ExFATTests.swift` | The tests; what can be moved to the Trash, and several things at once; an exFAT disk image |
+| `Tests/DiskLensTests.swift`, `TrashTests.swift`, `RemovalTests.swift`, `ExFATTests.swift` | The tests; what can be moved to the Trash, and several things at once; the questions asked, Undo, deleting at once and a drive's Trash; an exFAT disk image |
 | `DiskLens/ScanEngine.swift`, `Scanner.swift` | The scanner: reads the folder itself, then the folders in it in parallel with `fts` |
 | `DiskLens/Node.swift`, `ScanTypes.swift` | The folder tree and scan statistics |
 | `DiskLens/TreeOutline.swift` | The folder tree with size bars (AppKit outline view) |
@@ -270,7 +288,7 @@ A few rules keep DiskLens stable; please keep to them:
 | `DiskLens/Settings.swift`, `SettingsView.swift` | Preferences and the Settings window |
 | `DiskLens/ContentView.swift`, `AppModel.swift`, `DiskLensApp.swift` | Window layout, tabs, summary card, start and scanning screens, navigation history, scan control, menus |
 | `DiskLens/Theme.swift` | The look: colour palette, cards, chips, icons for file types |
-| `DiskLens/Support.swift` | Logging, file type groups, Finder actions, moving to the Trash (what's refused, the question asked), Full Disk Access check, scan history, disk names |
+| `DiskLens/Support.swift` | Logging, file type groups, Finder actions, moving to the Trash or deleting (what's refused, the question asked, putting back), Full Disk Access check, scan history, disk names |
 | `DiskLens/FolderChanges.swift` | Folder snapshots, comparing two scans, and storing the snapshots |
 | `DiskLens/AppIcon.icns`, `Tools/make-icon.swift` | The app icon, and the script that draws it (`swift Tools/make-icon.swift`) |
 | `DiskLens/Info.plist` | The icon setting Xcode merges into its generated Info.plist (`build.sh` writes its own) |

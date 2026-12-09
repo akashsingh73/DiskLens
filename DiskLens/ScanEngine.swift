@@ -61,6 +61,18 @@ enum ScanEngine {
         progress.startFinishing()
     }
 
+    /// Reads folders put back into a scan's tree as placeholders (`ScanResult.addFolder`): back from
+    /// the Trash (Undo), or what's left of a folder that couldn't be deleted in full. Read as the
+    /// scan reads folders, never fetching from the cloud, delivering each as a piece to fill in.
+    static func readAgain(_ folders: [CloudFolder], rootDevice: UInt64, links: HardLinkRegistry,
+                          topCount: Int, now: Int64, progress: ScanProgress,
+                          deliver: @escaping @Sendable (ScanPiece) -> Void) {
+        progress.startReading(branches: folders.count)
+        runWorkers(WorkQueue(folders), workers: readers, rootDevice: rootDevice, links: links, topCount: topCount,
+                   now: now, progress: progress, fetchCloud: false, deliver: deliver)
+        progress.startFinishing()
+    }
+
     /// How many folders are read at once. Reading a folder is almost all work inside macOS's file
     /// system, which serializes much of it: past about six readers, extra threads mostly wait on
     /// each other there. Measured on a 16-core Mac scanning 477,000 files: 16 readers took 1.66 s

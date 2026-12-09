@@ -24,6 +24,7 @@ struct DiskLensTests {
         }
         hardLinkTests(checks)
         trashRuleTests(checks)
+        removalTests(checks)
         exFATTests(checks)
         for path in CommandLine.arguments.dropFirst() {
             compareWithDu(path: path, checks)

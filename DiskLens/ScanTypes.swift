@@ -292,6 +292,17 @@ final class ScanResult: @unchecked Sendable {
     /// The clock the scan measured file ages against (seconds since 1970).
     var scanTime: Int64 { Int64(started.timeIntervalSince1970) }
 
+    /// Adds files to the File Types and Ages totals: back from the Trash.
+    func add(_ tally: FileTally) {
+        for (ext, totals) in tally.extensions {
+            extensions[ext, default: ExtensionTotals()].merge(totals)
+        }
+        for i in ageAllocated.indices {
+            ageAllocated[i] += tally.ageAllocated[i]
+            ageCounts[i] += tally.ageCounts[i]
+        }
+    }
+
     /// Takes files out of the File Types and Ages totals, after they were moved to the Trash.
     func remove(_ tally: FileTally) {
         for (ext, totals) in tally.extensions {
@@ -326,6 +337,8 @@ final class ScanResult: @unchecked Sendable {
                       replacing: holder === folder)
             return holder
         }
+        // No other link in the scan: if one comes back (Undo), it is counted, not taken as a copy.
+        if let key = link { links.forget([key]) }
         folder.removeOwnFile(size: size, allocated: allocated)
         var tally = FileTally()
         tally.add(ext: NameTools.fileExtension(of: (path as NSString).lastPathComponent),
@@ -347,16 +360,62 @@ final class ScanResult: @unchecked Sendable {
         var freed = files.tally
         let holders = foldersHoldingLinks(to: Set(files.linked.map(\.key)))
         var kept: [(file: LinkedFile, folder: Node)] = []
+        var gone: [FileKey] = []
         for file in files.linked {
             if let holder = holders[file.key] {
                 countLink(to: file.key, in: holder, size: file.size, allocated: file.allocated, modified: file.modified)
                 kept.append((file, holder))
             } else {
                 file.add(to: &freed, now: scanTime)
+                gone.append(file.key)
             }
         }
+        // No other link in the scan: if one comes back (Undo), it is counted, not taken as a copy.
+        links.forget(gone)
         remove(freed)
         return kept
+    }
+
+    // MARK: - Things coming back (Undo, or a folder only partly deleted)
+
+    /// Puts a folder back into `parent` as a placeholder, to be read with `ScanEngine.readAgain`
+    /// and filled in (`fillIn`), as cloud folders are. `facts`: the folder's own, from `lstat`.
+    /// Main thread.
+    func addFolder(named name: String, path: String, in parent: Node, facts: FileFacts) -> CloudFolder {
+        let node = Node(name: name, parent: parent)
+        node.hidden = HiddenFiles.isHidden(name: name, flags: facts.flags)
+        node.pending = true
+        if facts.device == rootDevice { node.folderAllocated = facts.allocated }
+        node.finalize()
+        parent.children.append(node)
+        var current: Node? = parent
+        while let folder = current {
+            folder.allocated += node.allocated
+            folder.folderCount += 1
+            current = folder.parent
+        }
+        return CloudFolder(path: path, name: name, node: node)
+    }
+
+    /// Puts a file back into `folder`, counted as a scan counts it: a hard link to a file the scan
+    /// already counts is noted, not counted again. `facts`: the file's own, from `lstat`. Main thread.
+    func addFile(_ path: String, in folder: Node, facts: FileFacts) {
+        if facts.links > 1, !links.isFirstSighting(facts.key) {
+            folder.noteUncountedLink(facts.key)
+            hardLinkDuplicates += 1
+            return
+        }
+        folder.addOwnFile(size: facts.size, allocated: facts.allocated, modified: facts.modified)
+        var tally = FileTally()
+        tally.add(ext: NameTools.fileExtension(of: (path as NSString).lastPathComponent), size: facts.size,
+                  allocated: facts.allocated, modified: facts.modified, now: scanTime)
+        add(tally)
+        var heap = TopFileHeap(capacity: topCount)
+        for file in topFiles where heap.wants(file.allocated) { heap.insert(file) }
+        if heap.wants(facts.allocated) {
+            heap.insert(TopFile(path: path, size: facts.size, allocated: facts.allocated, modified: facts.modified))
+            topFiles = heap.sortedDescending()
+        }
     }
 
     /// A folder of the scan holding a hard link to the file `key` that the scan left uncounted,
