@@ -223,6 +223,35 @@ struct RowOrder<Row: FastSortable> {
 
 // MARK: - Paths as Finder shows them
 
+/// Finder's names for folders: "Macintosh HD" for the startup disk, "Programme" for /Applications
+/// on a Mac set to German. Asking for one reads the disk, which can wait for seconds on a drive
+/// that is waking up or on a slow network, so it is asked on a thread of its own; until the answer
+/// comes, the folder's own name stands in, and views showing names redraw when it arrives.
+@MainActor
+final class DisplayNames: ObservableObject {
+    static let shared = DisplayNames()
+
+    /// The startup disk's name, asked once (it is the disk DiskLens itself runs from).
+    nonisolated static let startupDisk = FileManager.default.displayName(atPath: "/")
+
+    @Published private var known: [String: String] = [:]
+    private var asking: Set<String> = []
+
+    /// Finder's name for `path` if known yet, else the folder's own name (and it is asked for).
+    func name(of path: String) -> String {
+        if path == "/" || path == "/System/Volumes/Data" { return Self.startupDisk }
+        if let name = known[path] { return name }
+        if asking.insert(path).inserted {
+            Task { @MainActor [weak self] in
+                let name = await DiskThreads.value(qos: .utility) { FileManager.default.displayName(atPath: path) }
+                self?.known[path] = name
+            }
+        }
+        let own = (path as NSString).lastPathComponent
+        return own.isEmpty ? path : own
+    }
+}
+
 enum PathDisplay {
     private static let dataVolume = "/System/Volumes/Data"
 
@@ -317,59 +346,221 @@ enum FileActions {
         pasteboard.setString(text, forType: .string)
     }
 
-    /// Folders DiskLens refuses to trash: the home folder and everything that contains it,
-    /// ~/Library, the top level of any disk, and the system.
-    static func isProtected(_ path: String) -> Bool {
+    // MARK: Moving to the Trash
+
+    /// The folders macOS makes in a home folder. It doesn't let most of them be deleted, and
+    /// moving one to the Trash is never what cleaning up means: what's inside them goes instead.
+    nonisolated private static let homeFolders: Set<String> = ["Desktop", "Documents", "Downloads", "Library", "Movies",
+                                                    "Music", "Pictures", "Public"]
+
+    /// Whether DiskLens refuses to move `path` to the Trash, decided from the path alone (no disk).
+    nonisolated static func isProtected(_ path: String) -> Bool {
+        refusal(for: path) != nil
+    }
+
+    /// Why DiskLens won't move `path` to the Trash, decided from the path alone (no disk); nil if
+    /// it will. The system, the top of any disk, the home folder and the folders holding it, the
+    /// folders macOS makes in it, and the folders holding all of iCloud Drive or of a cloud storage
+    /// account, which would take everything in them off every device.
+    nonisolated static func refusal(for path: String) -> String? {
         let friendly = PathDisplay.friendly(path)
         let home = NSHomeDirectory()
-        if friendly == home || home.hasPrefix(friendly + "/") { return true }
-        if friendly == home + "/Library" { return true }
-        if friendly == "/System" || friendly.hasPrefix("/System/") { return true }
+        if friendly == home || home.hasPrefix(friendly + "/") || friendly == "/System" || friendly.hasPrefix("/System/") {
+            return "It's a system folder, your home folder, or a folder that contains it. Delete things inside it instead."
+        }
         let components = (friendly as NSString).pathComponents
-        if components.count <= 2 { return true }                                   // "/", "/Applications", "/Library"
-        if components.count == 3 && components[1] == "Volumes" { return true }    // another disk itself
+        if components.count <= 2 || (components.count == 3 && components[1] == "Volumes") {
+            return "It's at the top of a disk. Delete things inside it instead."
+        }
+        guard friendly.hasPrefix(home + "/") else { return nil }
+        let inHome = Array(components.dropFirst((home as NSString).pathComponents.count))
+        if inHome.count == 1, homeFolders.contains(inHome[0]) {
+            return "macOS keeps it in your home folder. Delete things inside it instead."
+        }
+        guard inHome.count >= 2, inHome[0] == "Library" else { return nil }
+        if inHome[1] == "Mobile Documents", inHome.count <= 3 {
+            return "It holds everything in iCloud Drive, or an app's documents in iCloud: moving it to the Trash would remove them from all your devices. Delete things inside it instead."
+        }
+        // An account's folder, and Google Drive's "My Drive" and "Shared drives" in it.
+        if inHome[1] == "CloudStorage",
+           inHome.count <= 3 || (inHome.count == 4 && inHome[2].hasPrefix("GoogleDrive-")) {
+            return "It holds everything in a cloud storage account: moving it to the Trash would remove all of it there too. Delete things inside it instead."
+        }
+        return nil
+    }
+
+    /// Why macOS won't let `path` go to the Trash, if it won't: a "deny delete" rule on it (macOS
+    /// puts one on ~/Library/Caches and other folders it makes), a lock, or a folder that can't be
+    /// changed (the one it's in, or itself: a folder moving keeps a link to where it is). Reads the
+    /// disk, so not on the main thread.
+    nonisolated static func refusalOnDisk(_ path: String) -> String? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }     // gone already: moving it says so
+        let locks = UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND | SF_RESTRICTED)
+        if UInt32(st.st_flags) & locks != 0 || deleteIsDenied(path) {
+            return "macOS protects it from being deleted. Delete things inside it instead."
+        }
+        let folder = (path as NSString).deletingLastPathComponent
+        let isFolder = (st.st_mode & S_IFMT) == S_IFDIR
+        if access(folder, W_OK | X_OK) != 0 || (isFolder && access(path, W_OK) != 0) {
+            return "You don't have permission to change it or the folder it's in. Finder can move it after asking for an administrator's password."
+        }
+        return nil
+    }
+
+    /// Whether the item's access rules deny deleting it.
+    nonisolated private static func deleteIsDenied(_ path: String) -> Bool {
+        guard let acl = acl_get_link_np(path, ACL_TYPE_EXTENDED) else { return false }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        var entry: acl_entry_t?
+        var which = ACL_FIRST_ENTRY.rawValue
+        while acl_get_entry(acl, which, &entry) == 0, let current = entry {
+            which = ACL_NEXT_ENTRY.rawValue
+            var tag = ACL_UNDEFINED_TAG
+            var permissions: acl_permset_t?
+            guard acl_get_tag_type(current, &tag) == 0, tag == ACL_EXTENDED_DENY,
+                  acl_get_permset(current, &permissions) == 0, let permissions else { continue }
+            if acl_get_perm_np(permissions, ACL_DELETE) == 1 { return true }
+        }
         return false
     }
 
-    /// Asks before moving an item to the Trash. Protected folders are refused with an explanation.
-    /// `extraHardLink` is for a hard link whose space is counted with another link to the same file.
-    static func confirmTrash(path: String, sizeText: String, extraHardLink: Bool = false) -> Bool {
-        let name = (path as NSString).lastPathComponent
-        if isProtected(path) {
-            let refusal = NSAlert()
-            refusal.messageText = "DiskLens won't move “\(name)” to the Trash."
-            refusal.informativeText = "It's a system folder, your home folder, or a folder that contains it. Delete things inside it instead."
-            refusal.alertStyle = .informational
-            refusal.runModal()
-            return false
+    /// The cloud service keeping `path` ("iCloud Drive", "Google Drive"), if one does: moving it to
+    /// the Trash removes it there too, on every device. Reads the disk (for iCloud's Desktop and
+    /// Documents folders), so not on the main thread.
+    nonisolated static func cloudService(of path: String) -> String? {
+        let friendly = PathDisplay.friendly(path)
+        let library = NSHomeDirectory() + "/Library/"
+        if friendly.hasPrefix(library + "Mobile Documents/") { return "iCloud Drive" }
+        let storage = library + "CloudStorage/"
+        if friendly.hasPrefix(storage) {
+            let account = friendly.dropFirst(storage.count).prefix { $0 != "/" }
+            switch account.prefix(while: { $0 != "-" }) {
+            case "GoogleDrive": return "Google Drive"
+            case "": return "cloud storage"
+            case let provider: return String(provider)
+            }
         }
+        let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isUbiquitousItemKey])
+        return values?.isUbiquitousItem == true ? "iCloud Drive" : nil
+    }
+
+    /// What the disk says about something to move to the Trash.
+    struct TrashCheck: Sendable {
+        /// Why it can't go, if it can't.
+        let refusal: String?
+        /// The cloud service keeping it, if one does (see `cloudService`).
+        let cloud: String?
+        /// For a file with other hard links, which file it is.
+        let link: FileKey?
+    }
+
+    /// Looks `path` up before it goes to the Trash. `findLink`: a file whose hard links matter.
+    /// Reads the disk, so not on the main thread.
+    nonisolated static func check(_ path: String, findLink: Bool) -> TrashCheck {
+        if let reason = refusal(for: path) ?? refusalOnDisk(path) {
+            return TrashCheck(refusal: reason, cloud: nil, link: nil)
+        }
+        var st = stat()
+        let link = findLink && lstat(path, &st) == 0 && st.st_nlink > 1 ? FileFacts(st).key : nil
+        return TrashCheck(refusal: nil, cloud: cloudService(of: path), link: link)
+    }
+
+    /// What to ask before moving things to the Trash.
+    struct TrashQuestion {
+        let names: [String]
+        /// Set when the items are everything in this folder.
+        var container: String?
+        let sizeText: String
+        /// Hard links whose file is still in another place: moving them frees nothing.
+        var freesNothing = false
+        /// How many of the items asked for can't be moved, and stay.
+        var left = 0
+        /// The cloud services keeping some of them.
+        var cloud: [String] = []
+        var advice: String?
+    }
+
+    /// Asks before moving things to the Trash.
+    static func confirmTrash(_ question: TrashQuestion) -> Bool {
+        let one = question.names.count == 1 && question.container == nil
+        var lines: [String] = []
+        if question.freesNothing {
+            lines.append(one
+                ? "It's a hard link: the same file is also in another place, so this frees no space."
+                : "They're hard links: the same files are also in other places, so this frees no space.")
+        } else if let container = question.container {
+            _ = container
+            lines.append("That's \(SizeFormat.count(question.names.count, "item")), \(question.sizeText) in all.")
+        } else {
+            lines.append(one ? "It takes \(question.sizeText)." : "They take \(question.sizeText).")
+        }
+        if let advice = question.advice { lines.append(advice) }
+        if let service = question.cloud.first {
+            let all = question.cloud.count == question.names.count
+            lines.append(one ? "It's in \(service): moving it to the Trash removes it from \(service) on all your devices too."
+                         : all ? "They're in \(service): moving them to the Trash removes them from \(service) on all your devices too."
+                         : "Some are in \(service): moving them to the Trash removes them from \(service) on all your devices too.")
+        }
+        if question.left > 0 {
+            lines.append("\(SizeFormat.count(question.left, "item")) that can't be moved stay\(question.left == 1 ? "s" : "") where \(question.left == 1 ? "it is" : "they are").")
+        }
+        lines.append(one ? "You can put it back from the Trash until you empty it."
+                     : "You can put them back from the Trash until you empty it.")
+
         let alert = NSAlert()
-        alert.messageText = "Move “\(name)” to the Trash?"
-        alert.informativeText = extraHardLink
-            ? "It's a hard link: the same file is also in another place, so this frees no space. You can put it back from the Trash until you empty it."
-            : "It takes \(sizeText). You can put it back from the Trash until you empty it."
+        if let container = question.container {
+            alert.messageText = "Move everything in “\(container)” to the Trash?"
+        } else {
+            alert.messageText = one ? "Move “\(question.names[0])” to the Trash?"
+                : "Move \(SizeFormat.count(question.names.count, "item")) to the Trash?"
+        }
+        alert.informativeText = lines.joined(separator: " ")
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Move to Trash")
         alert.addButton(withTitle: "Cancel")
         return alert.runModal() == .alertFirstButtonReturn
     }
 
-    /// Moves an item to the Trash (never deletes outright). Shows an alert if that fails.
-    /// Moves an item to the Trash on a thread of its own (a busy disk can take a while to answer)
-    /// and says why if it can't.
-    static func moveToTrash(path: String) async -> Bool {
-        let failed: (any Error)? = await DiskThreads.value {
-            do {
-                try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
-                return nil
-            } catch {
-                return error
-            }
+    /// Says why nothing was moved: every item asked for is one that can't go.
+    static func explainRefusal(_ refused: [(name: String, reason: String)]) {
+        guard let first = refused.first else { return }
+        let alert = NSAlert()
+        if refused.count == 1 {
+            alert.messageText = "DiskLens won't move “\(first.name)” to the Trash."
+            alert.informativeText = first.reason
+        } else {
+            alert.messageText = "DiskLens won't move these \(refused.count) items to the Trash."
+            alert.informativeText = "“\(first.name)”: \(first.reason)"
         }
-        guard let failed else { return true }
-        Log.files.error("Couldn't move to Trash: \(path, privacy: .public): \(failed.localizedDescription, privacy: .public)")
-        NSAlert(error: failed).runModal()
-        return false
+        alert.alertStyle = .informational
+        alert.runModal()
+    }
+
+    /// Says what couldn't be moved to the Trash after all, and why (the first reason, of several).
+    static func explainFailures(_ failed: [(name: String, error: any Error)]) {
+        guard let first = failed.first else { return }
+        if failed.count == 1 {
+            NSAlert(error: first.error).runModal()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "\(failed.count) items couldn't be moved to the Trash."
+        alert.informativeText = "“\(first.name)”: \(first.error.localizedDescription)"
+        alert.alertStyle = .warning
+        alert.runModal()
+    }
+
+    /// Moves an item to the Trash (never deletes outright); the error if it can't. Reads the disk,
+    /// so not on the main thread.
+    nonisolated static func moveToTrash(_ path: String) -> (any Error)? {
+        do {
+            try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+            return nil
+        } catch {
+            Log.files.error("Couldn't move to Trash: \(path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return error
+        }
     }
 }
 

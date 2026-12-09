@@ -10,10 +10,22 @@ cd "$(dirname "$0")"
 
 APP_NAME="DiskLens"
 APP="build/$APP_NAME.app"
-VERSION="1.1"
-BUILD_NUMBER="2"
 MIN_MACOS="14.0"
 ARCH="$(uname -m)"
+
+# The version and build number are kept in one place, the Xcode project (in Xcode: the DiskLens
+# target ▸ General ▸ Identity), so the app is numbered the same however it is built.
+project_setting() {
+  local values
+  values="$(sed -n "s/^[[:space:]]*$1 = \(.*\);\$/\1/p" DiskLens.xcodeproj/project.pbxproj | tr -d '"' | sort -u)"
+  if [[ -z "$values" || "$(wc -l <<<"$values" | tr -d ' ')" != 1 ]]; then
+    echo "DiskLens.xcodeproj should set $1 once (the same for Debug and Release); it has: ${values:-nothing}" >&2
+    exit 1
+  fi
+  echo "$values"
+}
+VERSION="$(project_setting MARKETING_VERSION)"
+BUILD_NUMBER="$(project_setting CURRENT_PROJECT_VERSION)"
 
 INSTALL=0
 OPEN=0

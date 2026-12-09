@@ -23,6 +23,8 @@ struct DiskLensTests {
             checks.fail("Couldn't build the test folder: \(error)")
         }
         hardLinkTests(checks)
+        trashRuleTests(checks)
+        exFATTests(checks)
         for path in CommandLine.arguments.dropFirst() {
             compareWithDu(path: path, checks)
         }
@@ -110,6 +112,17 @@ struct DiskLensTests {
                 "all count when the scan left none uncounted here")
 
         c.section("Moving hard links to the Trash")
+        // The space each hard-linked file takes, noted before any is moved.
+        var linkedSpace: [FileKey: Int64] = [:]
+        for name in ["same", "trio", "one", "two", "keep", "gone"] {
+            for file in files(name) where file.facts.links > 1 { linkedSpace[file.facts.key] = file.facts.allocated }
+        }
+        // What a folder holds, counted or not: the same whichever link of a file a scan counts.
+        func held(_ node: Node) -> (allocated: Int64, files: Int) {
+            let links = node.uncountedLinks ?? [:]
+            return (node.ownAllocated + links.reduce(0) { $0 + (linkedSpace[$1.key] ?? -1_000_000) * Int64($1.value) },
+                    node.ownFileCount + links.values.reduce(0, +))
+        }
         // The scan's numbers, after a move, against a new scan of what is left.
         func matchesNewScan(_ what: String) {
             guard let fresh = scan() else {
@@ -129,9 +142,16 @@ struct DiskLensTests {
                     c.fail("\(what): \(node.name) missing")
                     continue
                 }
-                c.expect(mine.ownAllocated == node.ownAllocated && mine.ownFileCount == node.ownFileCount
-                         && (mine.uncountedLinks ?? [:]) == (node.uncountedLinks ?? [:]),
-                         "\(what): \(node.name)'s own files")
+                // Folders are read several at a time, so a file linked from two of them may be
+                // counted in the other one this time; then what each folder holds must still match.
+                let sameLinks = Set((mine.uncountedLinks ?? [:]).keys) == Set((node.uncountedLinks ?? [:]).keys)
+                if sameLinks {
+                    c.expect(mine.ownAllocated == node.ownAllocated && mine.ownFileCount == node.ownFileCount
+                             && (mine.uncountedLinks ?? [:]) == (node.uncountedLinks ?? [:]),
+                             "\(what): \(node.name)'s own files")
+                } else {
+                    c.expect(held(mine) == held(node), "\(what): what \(node.name) holds")
+                }
             }
         }
         // A file Details lists in `name`, counted or not.
@@ -216,15 +236,17 @@ struct DiskLensTests {
         let inbox = ScanInbox()
         var shownBeforePieces = false
         var pendingAtShow = 0
+        var foldersAtShow = 0
+        var deeperAtShow = 0
         var shown: ScanResult?
         let outcome = ScanEngine.stream(path: f.root, displayName: "Fixture", topCount: 10, progress: ScanProgress(),
                                         showTree: { tree in
             shown = tree
             shownBeforePieces = inbox.takeAll().isEmpty
-            var stack = [tree.root]
-            while let node = stack.popLast() {
-                if node.pending { pendingAtShow += 1 }
-                stack.append(contentsOf: node.children)
+            for folder in tree.root.children where folder.kind == .directory {
+                foldersAtShow += 1
+                if folder.pending { pendingAtShow += 1 }
+                deeperAtShow += folder.children.count
             }
         }, deliver: { inbox.add($0) })
         guard case .finished(let live) = outcome, let tree = shown, tree === live else {
@@ -232,7 +254,9 @@ struct DiskLensTests {
             return
         }
         c.expect(shownBeforePieces, "the tree is shown before any folder below it is delivered")
-        c.expect(pendingAtShow > 0, "folders below the first two levels start out as still reading")
+        c.expect(pendingAtShow > 0, "the folders in the scanned folder start out as still reading")
+        c.equal(pendingAtShow, foldersAtShow, "the tree is shown once the scanned folder itself is read, before any folder in it")
+        c.equal(deeperAtShow, 0, "nothing inside those folders is read before the tree is shown")
         let pieces = inbox.takeAll()
         c.expect(pieces.count >= pendingAtShow, "a piece arrives for each folder still being read (plus any handed to idle workers)")
         live.fillIn(pieces)
@@ -251,7 +275,15 @@ struct DiskLensTests {
         c.equal(live.root.unreadableCount, whole.root.unreadableCount, "same unreadable folders")
         c.equal(live.extensions, whole.extensions, "same file types")
         c.equal(live.ageCounts, whole.ageCounts, "same ages")
-        c.equal(live.topFiles.map(\.path), whole.topFiles.map(\.path), "same largest files")
+        // Which link of a file linked from several folders a scan counts depends on which of those
+        // folders it reads first, and folders are read several at a time: compare files, not links.
+        func identities(_ files: [TopFile]) -> [String] {
+            files.map { file in
+                var st = Darwin.stat()
+                return lstat(file.path, &st) == 0 ? "\(file.allocated) \(st.st_dev):\(st.st_ino)" : file.path
+            }
+        }
+        c.equal(identities(live.topFiles), identities(whole.topFiles), "same largest files")
         c.equal(live.hardLinkDuplicates, whole.hardLinkDuplicates, "same extra hard links")
 
         c.section("Scans in several windows at once")
@@ -604,6 +636,27 @@ struct DiskLensTests {
         c.equal(top.allocated, 1_884, "and its total reaches the folders above")
         top.removeChild(photos)
         c.equal(top.allocated, 756, "moving a folder to the Trash takes away its own space too")
+
+        c.section("Space on the startup disk")
+        if let startup = AppModel.volumeInfo(at: "/") {
+            print("  \(SizeFormat.bytes(startup.available)) available of \(SizeFormat.bytes(startup.total)): \(SizeFormat.bytes(startup.free)) free, \(SizeFormat.bytes(startup.purgeable)) purgeable")
+            c.expect(startup.purgeable >= 0 && startup.free <= startup.available, "purgeable space is part of what's available")
+            c.expect(startup.free > 0 && startup.available <= startup.total, "free space is within the disk")
+        } else {
+            c.fail("couldn't look up the startup disk")
+        }
+
+        c.section("Numbers written the region's way")
+        let us = Locale(identifier: "en_US"), germany = Locale(identifier: "de_DE")
+        c.equal(SizeFormat.decimal(1234.56, decimals: 1, locale: us), "1,234.6", "United States")
+        c.equal(SizeFormat.decimal(1234.56, decimals: 1, locale: germany), "1.234,6", "Germany")
+        c.equal(SizeFormat.decimal(2, decimals: 2, locale: germany), "2,00", "places kept")
+        c.equal(SizeFormat.decimal(0.5, decimals: 9, locale: us), "0.500", "at most 3 places")
+        c.equal(SizeFormat.bytes(1_500_000), SizeFormat.decimal(1.5, decimals: 1) + " MB", "sizes use the region's numbers")
+        c.equal(SizeFormat.bytes(1_536, base: .binary, decimals: 2), SizeFormat.decimal(1.5, decimals: 2) + " KiB", "in binary units too")
+        c.equal(SizeFormat.bytes(999), "999 B", "bytes have no decimals")
+        c.equal(SizeFormat.bytes(1_000_000, unit: .giga, decimals: 3), SizeFormat.decimal(0.001, decimals: 3) + " GB", "a fixed unit")
+        c.equal(SizeFormat.percent(0.125), SizeFormat.decimal(12.5, decimals: 1) + " %", "percentages too")
 
         c.section("Counts with nouns")
         c.equal(SizeFormat.count(1, "extra hard link"), "1 extra hard link", "one")
@@ -1189,7 +1242,17 @@ struct DiskLensTests {
             ("Library/Developer/Xcode/DerivedData/App-abc/Build", 900 * mb),
             ("Library/Developer/Xcode/Archives/2026-01-01", 300 * mb),
             ("Library/Developer/Xcode/iOS DeviceSupport/18.0", 200 * mb),
+            ("Library/Developer/Xcode/watchOS DeviceSupport/11.0", 150 * mb),
             ("Library/Developer/CoreSimulator/Devices/UUID-1", 700 * mb),
+            ("Library/Developer/CoreSimulator/Caches/dyld", 250 * mb),
+            (".npm/_cacache/content-v2", 110 * mb),
+            (".gradle/caches/modules-2", 130 * mb),
+            (".gradle/wrapper/dists", 20 * mb),                                 // Gradle itself: kept
+            (".m2/repository/org", 140 * mb),
+            (".m2/settings", 1 * mb),                                            // Maven's settings: kept
+            (".cargo/registry/cache", 160 * mb),
+            (".cargo/bin", 30 * mb),                                             // tools Cargo installed: kept
+            (".cache/huggingface/hub", 600 * mb),
             ("Library/Caches/com.example.app", 100 * mb),
             ("Library/Caches/Homebrew/downloads", 400 * mb),
             ("Library/Application Support/MobileSync/Backup/device-1", 800 * mb),
@@ -1210,7 +1273,14 @@ struct DiskLensTests {
         let byKind = Dictionary(found.map { ($0.kind, $0) }, uniquingKeysWith: { first, _ in first })
 
         c.section("Suggestions: a home folder scan")
-        c.equal(Set(found.map(\.kind)), Set(Suggestions.Kind.allCases), "finds every kind of place")
+        c.equal(Set(found.map(\.kind)), Set(Suggestions.Kind.allCases).subtracting([.installers]),
+                "finds every kind of place in a home folder")
+        c.equal(byKind[.deviceSupport]?.nodes.map(\.name), ["iOS DeviceSupport", "watchOS DeviceSupport"],
+                "Device Support of each kind of device, largest first")
+        c.equal(byKind[.deviceSupport]?.allocated, 350 * mb, "Device Support's total")
+        c.equal(byKind[.gradle]?.nodes.first?.path, home + "/.gradle/caches", "only Gradle's caches")
+        c.equal(byKind[.maven]?.nodes.first?.path, home + "/.m2/repository", "only Maven's downloads")
+        c.equal(byKind[.cargo]?.nodes.first?.path, home + "/.cargo/registry", "only Cargo's downloads")
         c.equal(found.map(\.allocated), found.map(\.allocated).sorted(by: >), "largest first")
         c.equal(found.first?.kind, .docker, "the largest is Docker's data")
         c.equal(byKind[.derivedData]?.nodes.first?.path, home + "/Library/Developer/Xcode/DerivedData", "DerivedData's path")
@@ -1224,17 +1294,20 @@ struct DiskLensTests {
                 "node_modules of projects only, outer ones only, largest first")
         c.equal(packages?.allocated, 210 * mb, "node_modules total")
         c.equal(Suggestions.total(of: found),
-                (900 + 300 + 200 + 700 + 500 + 800 + 1_000 + 50 + 210) * mb, "the total counts Homebrew's cache once")
+                (900 + 300 + 350 + 700 + 250 + 500 + 110 + 130 + 140 + 160 + 600 + 800 + 1_000 + 50 + 210) * mb,
+                "the total counts Homebrew's cache once")
         for suggestion in found where suggestion.kind.canTrash {
             for node in suggestion.nodes {
                 c.expect(node.parent != nil, "\(suggestion.kind) is below the scan's top folder")
             }
         }
         for kind in Suggestions.Kind.allCases where kind.canTrash {
-            if let relative = kind.homePath {
+            for relative in kind.homePaths {
                 c.expect(!FileActions.isProtected(NSHomeDirectory() + "/" + relative), "\(kind) can be moved to the Trash")
             }
         }
+        c.expect(Suggestions.Kind.caches.trashesContents, "Caches: what is inside goes, not the folder macOS keeps")
+        c.expect(!Suggestions.Kind.derivedData.trashesContents, "DerivedData: the folder itself goes")
 
         c.section("Suggestions: other scans")
         let disk = SuggestionTree.make(rootPath: "/System/Volumes/Data", folders: [
@@ -1248,6 +1321,16 @@ struct DiskLensTests {
         ])
         let diskFound = Suggestions.find(in: disk, home: home)
         c.equal(diskFound.map(\.kind), [.caches, .nodeModules], "startup disk: the user's caches and project packages")
+        let withInstallers = SuggestionTree.make(rootPath: "/System/Volumes/Data", folders: [
+            ("Applications/Install macOS Sequoia.app/Contents", 15_000 * mb),
+            ("Applications/Install macOS Sonoma.app/Contents", 13_000 * mb),
+            ("Applications/Installer Helper.app/Contents", 10 * mb),            // not a macOS installer
+            ("Users/test/Downloads/Install macOS Ventura.app/Contents", 12_000 * mb),  // not in /Applications
+        ])
+        let installers = Suggestions.find(in: withInstallers, home: home).first { $0.kind == .installers }
+        c.equal(installers?.nodes.map(\.name), ["Install macOS Sequoia.app", "Install macOS Sonoma.app"],
+                "macOS installers in /Applications, largest first")
+        c.equal(installers?.allocated, 28_000 * mb, "their total")
         c.equal(diskFound.first?.nodes.first?.path, "/System/Volumes/Data/Users/test/Library/Caches",
                 "startup disk: found inside the data volume")
         c.equal(diskFound.last?.nodes.map(\.path), ["/System/Volumes/Data/Users/test/code/site/node_modules"],

@@ -116,10 +116,13 @@ struct SettingsView: View {
 
             LabeledContent("Full Disk Access") {
                 HStack {
-                    Text(access.granted ? "On" : "Off")
-                        .foregroundStyle(access.granted ? Color.green : Color.orange)
+                    switch access.granted {
+                    case true?: Text("On").foregroundStyle(Color.green)
+                    case false?: Text("Off").foregroundStyle(Color.orange)
+                    case nil: Text("Checking…").foregroundStyle(.secondary)
+                    }
                     Button("Open Privacy Settings") { FullDiskAccess.openSettings() }
-                    Button("Check Again") { access.granted = FullDiskAccess.isGranted }
+                    Button("Check Again") { access.check() }
                 }
             }
             Text("After turning it on, quit and reopen DiskLens.")
@@ -138,7 +141,18 @@ struct SettingsView: View {
 }
 
 /// Whether DiskLens has Full Disk Access, for the Settings window (the same for every window).
-/// A class so the app builds without SwiftUI's macros.
+/// A class so the app builds without SwiftUI's macros. Finding out reads the disk, so it is done
+/// on a thread of its own; nil until then.
+@MainActor
 private final class AccessCheck: ObservableObject {
-    @Published var granted = FullDiskAccess.isGranted
+    @Published var granted: Bool?
+
+    init() { check() }
+
+    func check() {
+        Task { @MainActor [weak self] in
+            let granted = await DiskThreads.value { FullDiskAccess.isGranted }
+            self?.granted = granted
+        }
+    }
 }

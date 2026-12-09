@@ -503,8 +503,7 @@ private struct SearchRow: View {
         let measure = hit.measure(bySize: settings.mode == .size)
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(nsImage: IconCache.icon(name: hit.name, path: hit.path, isFolder: hit.kind == .folder))
-                    .resizable()
+                FileIcon(name: hit.name, path: hit.path, isFolder: hit.kind == .folder)
                     .frame(width: 24, height: 24)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(name)

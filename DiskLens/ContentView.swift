@@ -447,7 +447,7 @@ struct SummaryCard: View {
         } else if !result.isComplete {
             Text("Stopped early: totals are incomplete").foregroundStyle(.orange)
         } else {
-            Text("Scanned in \(String(format: "%.1f", result.duration)) s").foregroundStyle(.secondary)
+            Text("Scanned in \(SizeFormat.decimal(result.duration, decimals: 1)) s").foregroundStyle(.secondary)
         }
     }
 
@@ -466,15 +466,24 @@ struct SummaryCard: View {
         let total = Double(volume.total)
         let used = Double(max(0, volume.total - volume.available))
         let scan = min(Double(scanned), used)
+        // Space macOS frees up on its own when it runs low (local snapshots, iCloud files, caches):
+        // in use, but counted as free, as Finder does.
+        let purgeable = min(Double(volume.purgeable), total - used)
+        let purgeableColor = Color.secondary.opacity(0.18)
+        let purgeableHelp = "Purgeable: space macOS frees up on its own when it runs low (local Time Machine snapshots, iCloud files it can download again, caches). Finder counts it as free."
+        var help = "This scan: \(settings.bytes(scanned)) · Rest of the disk in use: \(settings.bytes(Int64(used - scan)))"
+        if volume.purgeable > 0 { help += " · Purgeable: \(settings.bytes(volume.purgeable))" }
+        help += " · Free: \(settings.bytes(volume.free))"
         return VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.08))
+                RangeBar(from: used / total, to: (used + purgeable) / total).fill(purgeableColor)
                 RangeBar(from: 0, to: used / total).fill(Color.secondary.opacity(0.35))
                 RangeBar(from: 0, to: scan / total).fill(Color.accentColor)
             }
             .clipShape(Capsule())
             .frame(height: 8)
-            .help("This scan: \(settings.bytes(scanned)) · Rest of the disk in use: \(settings.bytes(Int64(used - scan))) · Free: \(settings.bytes(volume.available))")
+            .help(help)
             HStack(spacing: 10) {
                 LegendDot(color: .accentColor, text: "This scan")
                 LegendDot(color: Color.secondary.opacity(0.5), text: "Other")
@@ -485,6 +494,15 @@ struct SummaryCard: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+            // On a line of its own: the sidebar is narrow.
+            if volume.purgeable > 0 {
+                LegendDot(color: purgeableColor, text: "Purgeable \(settings.bytes(volume.purgeable)), counted as free")
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help(purgeableHelp)
+            }
         }
     }
 
@@ -706,6 +724,7 @@ private struct RecentScanRow: View {
     let settings: DisplaySettings
     let action: @MainActor () -> Void
     @StateObject private var hover = HoverState()
+    @ObservedObject private var names = DisplayNames.shared
 
     var body: some View {
         Button(action: action) {
@@ -742,9 +761,7 @@ private struct RecentScanRow: View {
 
     private var isVolume: Bool { entry.path == "/" || entry.path == "/System/Volumes/Data" }
 
-    private var name: String {
-        FileManager.default.displayName(atPath: isVolume ? "/" : entry.path)
-    }
+    private var name: String { names.name(of: entry.path) }
 }
 
 /// Shown at the top of the sidebar while DiskLens can't read protected folders.
@@ -766,7 +783,7 @@ struct FullDiskAccessBanner: View {
                 HStack(spacing: 10) {
                     Button("Turn On…") { FullDiskAccess.openSettings() }
                         .controlSize(.small)
-                    Button("Check Again") { model.fullDiskAccess = FullDiskAccess.isGranted }
+                    Button("Check Again") { model.checkFullDiskAccess() }
                         .buttonStyle(.link)
                         .font(.caption)
                 }

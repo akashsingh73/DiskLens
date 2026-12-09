@@ -168,28 +168,37 @@ enum KindNames {
 }
 
 /// Icons for list rows, cached because Finder icons are slow to look up.
+///
+/// An app's own icon is read from the app, on its disk, so it is read on a thread of its own: a
+/// drive that is waking up can take seconds to answer, and the window must not wait. The generic
+/// app icon stands in until it arrives; then `update` is called, and `loads` changes (SwiftUI).
 @MainActor
 enum IconCache {
     private static var cache: [String: NSImage] = [:]
+    /// Apps whose icons are being read, and what to tell once each is in.
+    private static var waiting: [String: [(NSImage) -> Void]] = [:]
+    private static let genericApp = NSWorkspace.shared.icon(for: .applicationBundle)
 
-    static func icon(for item: DetailItem) -> NSImage {
-        icon(name: item.name, path: item.id, isFolder: item.isFolder)
+    /// Changes each time an app's own icon arrives, for SwiftUI views to show it (see `FileIcon`).
+    static let loads = IconLoads()
+
+    static func icon(for item: DetailItem, update: ((NSImage) -> Void)? = nil) -> NSImage {
+        icon(name: item.name, path: item.id, isFolder: item.isFolder, update: update)
     }
 
-    static func icon(name: String, path: String, isFolder: Bool) -> NSImage {
-        let key: String
+    /// The icon to show now. For an app whose icon is still being read, the generic one, and
+    /// `update` gets the app's own once it is in.
+    static func icon(name: String, path: String, isFolder: Bool, update: ((NSImage) -> Void)? = nil) -> NSImage {
         if name.hasSuffix(".app") {
-            key = path
-        } else if isFolder {
-            key = "/folder"
-        } else {
-            key = "ext:" + (name as NSString).pathExtension.lowercased()
+            if let cached = cache[path] { return cached }
+            guard !path.isEmpty else { return genericApp }
+            load(path, then: update)
+            return genericApp
         }
+        let key = isFolder ? "/folder" : "ext:" + (name as NSString).pathExtension.lowercased()
         if let cached = cache[key] { return cached }
         let image: NSImage
-        if name.hasSuffix(".app") {
-            image = NSWorkspace.shared.icon(forFile: path)
-        } else if isFolder {
+        if isFolder {
             image = NSWorkspace.shared.icon(for: .folder)
         } else {
             let ext = (name as NSString).pathExtension
@@ -197,6 +206,45 @@ enum IconCache {
         }
         cache[key] = image
         return image
+    }
+
+    private static func load(_ path: String, then update: ((NSImage) -> Void)?) {
+        let first = waiting[path] == nil
+        waiting[path, default: []] += update.map { [$0] } ?? []
+        guard first else { return }
+        Task { @MainActor in
+            let icon = await DiskThreads.value { ReadIcon(image: NSWorkspace.shared.icon(forFile: path)) }
+            cache[path] = icon.image
+            let updates = waiting.removeValue(forKey: path) ?? []
+            for update in updates { update(icon.image) }
+            loads.arrived()
+        }
+    }
+}
+
+/// An app's icon, read on another thread and handed to the main thread, which alone uses it.
+private struct ReadIcon: @unchecked Sendable {
+    let image: NSImage
+}
+
+/// Changes each time an app's own icon arrives (see `IconCache`).
+@MainActor
+final class IconLoads: ObservableObject {
+    @Published private(set) var count = 0
+
+    fileprivate func arrived() { count += 1 }
+}
+
+/// A file's or folder's icon in a SwiftUI list: for an app, its own icon once it has been read.
+struct FileIcon: View {
+    let name: String
+    let path: String
+    let isFolder: Bool
+    @ObservedObject private var loads = IconCache.loads
+
+    var body: some View {
+        Image(nsImage: IconCache.icon(name: name, path: path, isFolder: isFolder))
+            .resizable()
     }
 }
 
@@ -277,14 +325,18 @@ struct DetailsView: View {
         return nil
     }
 
-    private func trash(_ item: DetailItem) {
-        if item.isFolder {
-            if let folder = state.folderLookup[item.id] { model.trash(node: folder) }
-        } else {
-            model.trashFile(path: item.id, size: item.size, allocated: item.allocated,
-                            modified: Int64(item.modified.timeIntervalSince1970),
-                            uncountedLink: item.uncountedLink)
+    /// Moves the rows' items to the Trash, asking once for all of them.
+    private func trash(_ items: [DetailItem]) {
+        let wanted = items.compactMap { item -> AppModel.TrashItem? in
+            if item.isFolder { return state.folderLookup[item.id].map(AppModel.TrashItem.folder) }
+            return .file(path: item.id, size: item.size, allocated: item.allocated,
+                         modified: Int64(item.modified.timeIntervalSince1970), uncountedLink: item.uncountedLink)
         }
+        guard !wanted.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        model.trash(wanted)
     }
 
     /// Selects the file a search result asked for, once this folder's files are listed.
@@ -971,7 +1023,7 @@ struct DetailsTable: NSViewRepresentable {
     let open: @MainActor (DetailItem) -> Void
     let showContents: @MainActor (DetailItem) -> Void
     let quickLook: @MainActor (DetailItem) -> Void
-    let trash: @MainActor (DetailItem) -> Void
+    let trash: @MainActor ([DetailItem]) -> Void
 
     /// The columns hidden with the header's menu.
     private static let hiddenColumnsKey = "detailsHiddenColumns"
@@ -984,7 +1036,7 @@ struct DetailsTable: NSViewRepresentable {
         table.usesAlternatingRowBackgroundColors = true
         table.rowHeight = 24
         table.intercellSpacing = NSSize(width: 8, height: 0)
-        table.allowsMultipleSelection = false
+        table.allowsMultipleSelection = true
         table.allowsEmptySelection = true
         table.allowsColumnReordering = true
         table.allowsColumnResizing = true
@@ -1104,12 +1156,10 @@ struct DetailsTable: NSViewRepresentable {
                 // while a big folder is read.)
                 if rows.count != previousCount { table.noteNumberOfRowsChanged() }
                 showRowsAgain(in: table)
-                // The rows may have moved: keep the same item selected, not the same position.
-                select(parent.selection.first, in: table, near: previousRow)
-            } else if let wanted = parent.selection.first, wanted != selectedID(in: table) {
-                select(wanted, in: table, near: table.selectedRow)
-            } else if parent.selection.isEmpty, table.selectedRow >= 0 {
-                table.deselectAll(nil)
+                // The rows may have moved: keep the same items selected, not the same positions.
+                select(parent.selection, in: table, near: previousRow)
+            } else if parent.selection != selectedIDs(in: table) {
+                select(parent.selection, in: table, near: table.selectedRow)
             }
 
             if let target = parent.scrollTarget {
@@ -1136,22 +1186,25 @@ struct DetailsTable: NSViewRepresentable {
             }
         }
 
-        private func selectedID(in table: NSTableView) -> String? {
-            let row = table.selectedRow
-            return rows.indices.contains(row) ? rows[row].id : nil
+        private func selectedIDs(in table: NSTableView) -> Set<String> {
+            Set(table.selectedRowIndexes.lazy.filter { self.rows.indices.contains($0) }.map { self.rows[$0].id })
         }
 
-        private func select(_ id: String?, in table: NSTableView, near hint: Int) {
-            guard let id else {
-                if table.selectedRow >= 0 { table.deselectAll(nil) }
-                return
+        /// The selected rows' items, in the order shown.
+        private func selectedItems(in table: NSTableView) -> [DetailItem] {
+            table.selectedRowIndexes.filter { rows.indices.contains($0) }.map { rows[$0] }
+        }
+
+        private func select(_ ids: Set<String>, in table: NSTableView, near hint: Int) {
+            let wanted: IndexSet
+            if ids.count <= 16 {
+                // Usually each item is still where it was, or near it.
+                wanted = IndexSet(ids.compactMap { rows.row(of: $0, near: hint) })
+            } else {
+                // Many (Select All in a big folder): one pass over the rows rather than a search for each.
+                wanted = IndexSet(rows.indices.filter { ids.contains(rows[$0].id) })
             }
-            // Usually the item is still where it was, or near it.
-            if let row = rows.row(of: id, near: hint) {
-                if table.selectedRow != row { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
-            } else if table.selectedRow >= 0 {
-                table.deselectAll(nil)
-            }
+            if table.selectedRowIndexes != wanted { table.selectRowIndexes(wanted, byExtendingSelection: false) }
         }
 
         /// Selects a row and scrolls it to the middle, with the Name column in view.
@@ -1222,8 +1275,7 @@ struct DetailsTable: NSViewRepresentable {
 
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard !applying, let table else { return }
-            let id = selectedID(in: table)
-            parent.selection = id.map { [$0] } ?? []
+            parent.selection = selectedIDs(in: table)
         }
 
         func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
@@ -1245,6 +1297,7 @@ struct DetailsTable: NSViewRepresentable {
             switch key {
             case .open: parent.open(rows[row])
             case .quickLook: parent.quickLook(rows[row])
+            case .trash: if let table { parent.trash(selectedItems(in: table)) }
             }
         }
 
@@ -1281,8 +1334,24 @@ struct DetailsTable: NSViewRepresentable {
             }
             let row = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
             guard rows.indices.contains(row) else { return }
-            let item = rows[row]
             let parent = self.parent
+            // Right-clicking one of several selected rows acts on all of them, as in Finder.
+            if table.selectedRowIndexes.count > 1, table.selectedRowIndexes.contains(row) {
+                let items = selectedItems(in: table)
+                let paths = items.map(\.id)
+                menu.addItem(DetailsMenuItem("Reveal \(SizeFormat.count(items.count, "Item")) in Finder") {
+                    FileActions.reveal(paths)
+                })
+                menu.addItem(DetailsMenuItem("Copy Paths") {
+                    FileActions.copyText(paths.map(PathDisplay.friendly).joined(separator: "\n"))
+                })
+                menu.addItem(.separator())
+                menu.addItem(DetailsMenuItem.trash("Move \(SizeFormat.count(items.count, "Item")) to Trash…") {
+                    parent.trash(items)
+                })
+                return
+            }
+            let item = rows[row]
             if item.isFolder {
                 menu.addItem(DetailsMenuItem("Show Contents") { parent.showContents(item) })
                 menu.addItem(.separator())
@@ -1292,7 +1361,7 @@ struct DetailsTable: NSViewRepresentable {
             menu.addItem(DetailsMenuItem("Quick Look") { parent.quickLook(item) })
             menu.addItem(DetailsMenuItem("Copy Path") { FileActions.copyPath(item.id) })
             menu.addItem(.separator())
-            menu.addItem(DetailsMenuItem("Move to Trash…") { parent.trash(item) })
+            menu.addItem(DetailsMenuItem.trash("Move to Trash…") { parent.trash([item]) })
         }
 
         private func saveHiddenColumns() {
@@ -1303,13 +1372,18 @@ struct DetailsTable: NSViewRepresentable {
     }
 }
 
-/// The table behind Details: Return opens the selected item and Space shows it in Quick Look.
+/// The table behind Details: Return opens the selected item, Space shows it in Quick Look, and
+/// ⌘⌫ moves the selected items to the Trash (asking first).
 final class DetailsTableView: NSTableView {
-    enum Key { case open, quickLook }
+    enum Key { case open, quickLook, trash }
     var onKey: ((Key, Int) -> Void)?
 
     override func keyDown(with event: NSEvent) {
         let row = selectedRow
+        if row >= 0, KeyPress.isMoveToTrash(event) {
+            onKey?(.trash, row)
+            return
+        }
         if row >= 0, event.modifierFlags.intersection([.command, .option, .control]).isEmpty {
             switch event.charactersIgnoringModifiers {
             case " ":
@@ -1326,6 +1400,15 @@ final class DetailsTableView: NSTableView {
     }
 }
 
+/// Keys that mean the same in Details and the folder tree.
+enum KeyPress {
+    /// ⌘⌫, as in Finder.
+    static func isMoveToTrash(_ event: NSEvent) -> Bool {
+        event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command
+            && event.charactersIgnoringModifiers == "\u{7F}"
+    }
+}
+
 /// A menu item that runs a closure.
 private final class DetailsMenuItem: NSMenuItem {
     private let run: @MainActor () -> Void
@@ -1334,6 +1417,14 @@ private final class DetailsMenuItem: NSMenuItem {
         self.run = run
         super.init(title: title, action: #selector(runAction), keyEquivalent: "")
         target = self
+    }
+
+    /// A Move to Trash item, showing its shortcut (⌘⌫).
+    static func trash(_ title: String, run: @escaping @MainActor () -> Void) -> DetailsMenuItem {
+        let item = DetailsMenuItem(title, run: run)
+        item.keyEquivalent = "\u{8}"
+        item.keyEquivalentModifierMask = .command
+        return item
     }
 
     required init(coder: NSCoder) {
@@ -1388,6 +1479,8 @@ final class DetailsNameCell: NSTableCellView {
     private let icon = NSImageView()
     private let label = NSTextField(labelWithString: "")
     private var shown: (name: String, image: NSImage, unreadable: Bool, hidden: Bool)?
+    /// What the row shows (its path), so an app's icon that arrives later goes to the right row.
+    private var shownPath = ""
 
     init() {
         super.init(frame: .zero)
@@ -1405,7 +1498,13 @@ final class DetailsNameCell: NSTableCellView {
     }
 
     func show(_ item: DetailItem) {
-        let image = IconCache.icon(for: item)
+        shownPath = item.id
+        let path = item.id
+        let image = IconCache.icon(for: item) { [weak self] appIcon in
+            guard let self, self.shownPath == path else { return }
+            self.shown?.image = appIcon
+            self.icon.image = appIcon
+        }
         if let shown, shown.name == item.name, shown.image === image, shown.unreadable == item.unreadable,
            shown.hidden == item.hidden { return }
         shown = (item.name, image, item.unreadable, item.hidden)

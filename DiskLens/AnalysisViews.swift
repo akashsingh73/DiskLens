@@ -184,8 +184,7 @@ struct TopFilesView: View {
         Table(FastSort.sorted(result.topFiles, using: state.sortOrder), selection: $state.selection, sortOrder: $state.sortOrder) {
             TableColumn("Name", value: \.name) { file in
                 HStack(spacing: 8) {
-                    Image(nsImage: IconCache.icon(name: file.name, path: file.path, isFolder: false))
-                        .resizable()
+                    FileIcon(name: file.name, path: file.path, isFolder: false)
                         .frame(width: 24, height: 24)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(file.name)
@@ -223,9 +222,15 @@ struct TopFilesView: View {
             // Right-clicking one of several selected rows hands over the whole selection, with no
             // way to tell which row was clicked: offer only what makes sense for all of them.
             if ids.count > 1 {
-                let paths = result.topFiles.map(\.path).filter { ids.contains($0) }
+                let files = result.topFiles.filter { ids.contains($0.path) }
+                let paths = files.map(\.path)
                 Button("Reveal \(SizeFormat.count(paths.count, "File")) in Finder") { FileActions.reveal(paths) }
                 Button("Copy Paths") { FileActions.copyText(paths.map(PathDisplay.friendly).joined(separator: "\n")) }
+                Divider()
+                Button("Move \(SizeFormat.count(files.count, "File")) to Trash…", role: .destructive) {
+                    model.trash(files.map { .file(path: $0.path, size: $0.size, allocated: $0.allocated,
+                                                  modified: $0.modified, uncountedLink: nil) })
+                }
             } else if let path = ids.first, let file = result.topFiles.first(where: { $0.path == path }) {
                 Button("Reveal in Finder") { FileActions.reveal(file.path) }
                 Button("Open") { FileActions.open(file.path) }
@@ -467,6 +472,7 @@ struct HistoryView: View {
 struct ChangesList: View {
     @ObservedObject var model: AppModel
     let settings: DisplaySettings
+    @ObservedObject private var names = DisplayNames.shared
 
     @StateObject private var state = ChangesState()
 
@@ -494,7 +500,7 @@ struct ChangesList: View {
 
     private func header(_ comparison: FolderComparison, scan: ScanResult) -> some View {
         let base = comparison.base
-        let source = base.partOf.map { "from a scan of " + FileManager.default.displayName(atPath: $0) }
+        let source = base.partOf.map { "from a scan of " + names.name(of: $0) }
         return VStack(alignment: .leading, spacing: 8) {
             SectionTitle(title: "Changes since " + base.date.formatted(.dateTime.year().month(.abbreviated).day().hour().minute()),
                          systemImage: "arrow.up.arrow.down", detail: source)
@@ -598,14 +604,11 @@ struct ChangesList: View {
             Image(systemName: "doc.on.doc")
                 .foregroundStyle(.secondary)
         case .removed:
-            Image(nsImage: IconCache.icon(name: change.name, path: "", isFolder: true))
-                .resizable()
+            FileIcon(name: change.name, path: "", isFolder: true)
                 .opacity(0.45)
         default:
-            Image(nsImage: IconCache.icon(name: change.name,
-                                          path: FolderSnapshot.absolutePath(of: change.path, inside: scan.rootPath),
-                                          isFolder: true))
-                .resizable()
+            FileIcon(name: change.name, path: FolderSnapshot.absolutePath(of: change.path, inside: scan.rootPath),
+                     isFolder: true)
         }
     }
 

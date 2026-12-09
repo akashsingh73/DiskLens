@@ -202,6 +202,11 @@ struct TreemapView: View {
                         }
                         Button("Reveal in Finder") { FileActions.reveal(target.path) }
                         Button("Copy Path") { FileActions.copyPath(target.path) }
+                        if target.kind == .directory && !target.isRoot {
+                            Divider()
+                            Button("Move to Trash…", role: .destructive) { model.trash(node: target) }
+                                .disabled(target.pending || target.otherVolume || model.isReadingTree)
+                        }
                     }
                 }
             Divider()

@@ -95,8 +95,10 @@ struct TopFileHeap {
         for file in other.items where wants(file.allocated) { insert(file) }
     }
 
+    /// Largest first; files of the same size by path, so they come out the same way every scan
+    /// (the folders are read several at a time, in no fixed order).
     func sortedDescending() -> [TopFile] {
-        items.sorted { $0.allocated > $1.allocated }
+        items.sorted { $0.allocated != $1.allocated ? $0.allocated > $1.allocated : $0.path < $1.path }
     }
 
     private mutating func siftUp(_ index: Int) {

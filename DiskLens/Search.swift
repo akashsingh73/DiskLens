@@ -450,32 +450,40 @@ final class FileSearch: @unchecked Sendable {
         let chunks = (folders.count + chunkSize - 1) / chunkSize
         let readers = ScanEngine.readers
         // As many threads as a scan uses (see `ScanEngine.readers`), each taking every n-th chunk,
-        // so the biggest folders are still read first. Matches show up chunk by chunk.
+        // so the biggest folders are still read first. Matches show up chunk by chunk. Nothing is
+        // downloaded: a folder that went back to the cloud since the scan is skipped, as the scan
+        // skips one, rather than fetched from the internet.
         DiskThreads.run(readers) { [self] reader in
-            for chunk in stride(from: reader, to: chunks, by: readers) {
-                var local = LargestHits(capacity: limit, bySize: bySize)
-                var read = 0
-                for entry in folders[(chunk * chunkSize)..<min(folders.count, (chunk + 1) * chunkSize)] {
-                    if isCancelled { return }
-                    let path = index.path(of: entry.folder)
-                    FolderReader.files(in: path, matching: query, uncounted: entry.uncounted) { name, facts, counted in
-                        let allocated = counted ? facts.allocated : 0
-                        guard local.wants(bySize ? facts.size : allocated) else {
-                            local.count()
-                            return
-                        }
-                        local.add(SearchHit(kind: .file, name: name, folder: entry.folder, size: facts.size,
-                                            allocated: allocated, path: SearchIndex.join(path, [name]), counted: counted))
-                    }
-                    read += 1
-                }
-                lock.lock()
-                found.merge(local)
-                foldersRead += read
-                lock.unlock()
-            }
+            CloudFiles.withoutFetching { search(chunksFrom: reader, every: readers, chunks: chunks, of: folders, size: chunkSize) }
         }
         markFinished()
+    }
+
+    /// One reader's share: every `step`-th chunk of `chunkSize` folders, from chunk `first`.
+    private func search(chunksFrom first: Int, every step: Int, chunks: Int, of folders: [SearchIndex.FileFolder],
+                        size chunkSize: Int) {
+        for chunk in stride(from: first, to: chunks, by: step) {
+            var local = LargestHits(capacity: limit, bySize: bySize)
+            var read = 0
+            for entry in folders[(chunk * chunkSize)..<min(folders.count, (chunk + 1) * chunkSize)] {
+                if isCancelled { return }
+                let path = index.path(of: entry.folder)
+                FolderReader.files(in: path, matching: query, uncounted: entry.uncounted) { name, facts, counted in
+                    let allocated = counted ? facts.allocated : 0
+                    guard local.wants(bySize ? facts.size : allocated) else {
+                        local.count()
+                        return
+                    }
+                    local.add(SearchHit(kind: .file, name: name, folder: entry.folder, size: facts.size,
+                                        allocated: allocated, path: SearchIndex.join(path, [name]), counted: counted))
+                }
+                read += 1
+            }
+            lock.lock()
+            found.merge(local)
+            foldersRead += read
+            lock.unlock()
+        }
     }
 
     private func markFinished() {

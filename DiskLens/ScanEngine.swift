@@ -31,9 +31,10 @@ enum ScanEngine {
     }
 
     /// Scans `path`, handing the tree over in pieces as it goes:
-    /// - `showTree` gets the result as soon as the first two levels are read (a fraction of a
-    ///   second). From then on the tree belongs to the receiver, normally the main thread, and the
-    ///   scan never touches it again. The folders below those two levels are marked `pending`.
+    /// - `showTree` gets the result as soon as the folder itself is listed (a fraction of a second,
+    ///   even with tens of thousands of files in it). From then on the tree belongs to the receiver,
+    ///   normally the main thread, and the scan never touches it again. The folders in it are
+    ///   marked `pending`.
     /// - `deliver` gets each of those folders once it has been read in full, on a worker thread;
     ///   the receiver adds it with `ScanResult.fillIn`.
     /// Returns once every piece has been delivered (or the scan was stopped).
@@ -70,8 +71,15 @@ enum ScanEngine {
     /// Reads the queue's folders with `workers` threads until all are read, delivering each
     /// as a piece. Busy workers hand subfolders to idle ones (see `WorkQueue`), so every worker
     /// stays busy until the end however lopsided the folders are.
+    ///
+    /// With `listFirst`, the folders the queue begins with are only listed: their own files are
+    /// delivered at once, and the folders in them are queued to read after every one is listed.
+    /// That shows the top of the tree in a moment, and splits the work finely enough to share:
+    /// reading the folders of a home folder whole took 18.4 s instead of 15.7 s, mostly waiting
+    /// on `~/Library`.
     private static func runWorkers(_ queue: WorkQueue, workers: Int, rootDevice: UInt64, links: HardLinkRegistry,
                                    topCount: Int, now: Int64, progress: ScanProgress, fetchCloud: Bool,
+                                   listFirst: Bool = false,
                                    deliver: @escaping @Sendable (ScanPiece) -> Void) {
         // Reading from the disk, scans of the same disk (one per window) take turns at its readers.
         // Reading from the cloud waits on the internet instead, so it doesn't.
@@ -107,8 +115,13 @@ enum ScanEngine {
                     progress.branchStarted(job.id, path: folder.path)
                     let contents = Node(name: folder.name, parent: nil)
                     var acc = ScanAccumulator(topCount: topCount)
+                    let readLater: ((CloudFolder) -> Void)? = listFirst && !job.handedOff ? { inner in
+                        queue.add(inner, after: true)
+                        progress.branchAdded()
+                    } : nil
                     scanBranch(path: folder.path, root: contents, rootDevice: rootDevice, acc: &acc, links: links,
-                               progress: progress, now: now, fetchCloud: fetchCloud, split: queue)
+                               progress: progress, now: now, fetchCloud: fetchCloud, split: queue,
+                               readLater: readLater)
                     slots?.giveBack(for: progress)
                     if contents.cloudOnly {
                         acc.cloudFolders.append(CloudFolder(path: folder.path, name: folder.name, node: folder.node))
@@ -161,33 +174,28 @@ enum ScanEngine {
         var main = ScanAccumulator(topCount: topCount)
         main.addFolderSpace(rootFacts.allocated, to: root)
 
-        // Read the first two levels directly, then scan each deeper branch on its own core.
-        let firstLevel = listFolder(path: path, folder: root, rootDevice: rootDevice,
-                                    acc: &main, links: links, now: now, progress: progress)
-        var jobs: [(path: String, node: Node)] = []
-        for entry in firstLevel {
-            if progress.isCancelled { return .cancelled }
-            jobs += listFolder(path: entry.path, folder: entry.node, rootDevice: rootDevice,
-                               acc: &main, links: links, now: now, progress: progress)
-        }
+        // The folder's own files, and its folders, which are read next, several at a time. This is
+        // the same reading as for every other folder (`fts`, which reads a folder's details in one
+        // pass): asking for each file by name instead took over a minute for a folder of 88,000
+        // files on an exFAT drive, where every lookup searches the whole folder, and only then
+        // did the tree appear.
+        var branches: [CloudFolder] = []
+        scanBranch(path: path, root: root, rootDevice: rootDevice, acc: &main, links: links,
+                   progress: progress, now: now, readLater: { branches.append($0) })
         if progress.isCancelled { return .cancelled }
         main.flush(to: progress, currentPath: path)
 
-        // The first two levels become the tree on screen; the folders below them are read next,
-        // each into a tree of its own, and filled in as they finish.
-        for job in jobs { job.node.pending = true }
-        for entry in firstLevel { entry.node.finalize() }
-        root.finalize()
+        // That becomes the tree on screen; its folders are read next, each into a tree of its own
+        // (listed first, then the folders in them; busy workers hand parts of theirs to idle ones),
+        // and filled in as they finish.
         let result = ScanResult(root: root, rootPath: path, displayName: displayName, started: started,
                                 rootDevice: rootDevice, topCount: topCount, links: links)
         result.absorb(main)
-        // Paths and names copied now, so the workers never touch the tree on screen.
-        let branches = jobs.map { CloudFolder(path: $0.path, name: $0.node.name, node: $0.node) }
         progress.startReading(branches: branches.count)
         showTree(result)
 
         runWorkers(WorkQueue(branches), workers: readers, rootDevice: rootDevice, links: links, topCount: topCount,
-                   now: now, progress: progress, fetchCloud: false, deliver: deliver)
+                   now: now, progress: progress, fetchCloud: false, listFirst: true, deliver: deliver)
         if progress.isCancelled { return .cancelled }
         progress.startFinishing()
         return .finished(result)
@@ -208,87 +216,17 @@ enum ScanEngine {
         return "Couldn't read “\(name)”: \(String(cString: strerror(code)))."
     }
 
-    /// Lists one folder directly: adds its files to `folder` and returns subfolders still to scan.
-    static func listFolder(path: String, folder: Node, rootDevice: UInt64,
-                           acc: inout ScanAccumulator, links: HardLinkRegistry,
-                           now: Int64, progress: ScanProgress? = nil) -> [(path: String, node: Node)] {
-        guard let dir = opendir(path) else {
-            if CloudFiles.isCloudOnly(errorCode: errno) {
-                folder.cloudOnly = true
-                acc.cloudOnly += 1
-                acc.cloudFolders.append(CloudFolder(path: path, name: folder.name, node: folder))
-            } else {
-                folder.unreadable = true
-                acc.noteUnreadable(path)
-            }
-            return []
-        }
-        defer { closedir(dir) }
-        let fd = dirfd(dir)
-        var subfolders: [(path: String, node: Node)] = []
-        var counter = 0
-
-        while true {
-            // A folder of a million files near the top: show how far it got, and stop when told to.
-            counter += 1
-            if counter & 0x3FF == 0, let progress {
-                acc.flush(to: progress, currentPath: path)
-                if progress.isCancelled { return subfolders }
-            }
-            // readdir returns nil both at the end and on an error; only an error sets errno.
-            errno = 0
-            guard let entry = readdir(dir) else { break }
-            let name = NameTools.name(of: entry)
-            if name == "." || name == ".." { continue }
-
-            var st = stat()
-            guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
-                acc.statErrors += 1
-                continue
-            }
-            let facts = FileFacts(st)
-            let childPath = path.hasSuffix("/") ? path + name : path + "/" + name
-
-            if facts.isDirectory {
-                let child = Node(name: name, parent: folder)
-                child.hidden = HiddenFiles.isHidden(name: name, flags: facts.flags)
-                folder.children.append(child)
-                acc.pendingFolders += 1
-                if facts.device == rootDevice { acc.addFolderSpace(facts.allocated, to: child) }
-                if facts.isDataless {
-                    child.cloudOnly = true
-                    acc.cloudOnly += 1
-                    acc.cloudFolders.append(CloudFolder(path: childPath, name: name, node: child))
-                } else if facts.device != rootDevice {
-                    child.otherVolume = true
-                    acc.otherVolumes += 1
-                } else {
-                    subfolders.append((childPath, child))
-                }
-            } else {
-                acc.addFile(to: folder, facts: facts, ext: NameTools.fileExtension(of: name),
-                            now: now, links: links, path: { childPath })
-            }
-        }
-        let readError = errno
-        if readError != 0 {
-            // Reading stopped partway (a drive failing or unplugged, say): what was read stays,
-            // and the folder is listed among those that couldn't be read in full.
-            Log.scan.error("Couldn't finish reading \(path, privacy: .public): \(String(cString: strerror(readError)), privacy: .public)")
-            folder.unreadable = true
-            acc.noteUnreadable(path)
-        }
-        return subfolders
-    }
-
     /// Scans one branch with fts (the same traversal `du` uses). Folders only in the cloud are
     /// marked and listed rather than read, unless `fetchCloud` is set (reading them after a scan).
     /// The branch's own top folder, if it is in the cloud, is marked but not listed: the caller
     /// knows where it belongs in the tree.
+    ///
+    /// With `readLater`, only the folder itself is read: each folder in it is marked `pending` and
+    /// handed to `readLater` instead (the start of a scan, which shows that much at once).
     static func scanBranch(path: String, root: Node, rootDevice: UInt64,
                            acc: inout ScanAccumulator, links: HardLinkRegistry,
                            progress: ScanProgress, now: Int64, fetchCloud: Bool = false,
-                           split: WorkQueue? = nil) {
+                           split: WorkQueue? = nil, readLater: ((CloudFolder) -> Void)? = nil) {
         guard let cPath = strdup(path) else { return }
         defer { free(cPath) }
         var arguments: [UnsafeMutablePointer<CChar>?] = [cPath, nil]
@@ -356,6 +294,11 @@ enum ScanEngine {
                 } else if !sameDisk {
                     child.otherVolume = true          // fts will not descend into it (FTS_XDEV)
                     acc.otherVolumes += 1
+                } else if let readLater {
+                    // Only the folder itself is read here; fts hands this one back at once as FTS_DP.
+                    fts_set(stream, entry, FTS_SKIP)
+                    child.pending = true
+                    readLater(CloudFolder(path: String(cString: entry.pointee.fts_path), name: child.name, node: child))
                 } else if handOff, level <= 3, let split, worthHandingOff(entry) {
                     // Another worker is idle: hand it this subfolder instead of reading it here.
                     // Only folders near the top of this branch that hold a few things are worth

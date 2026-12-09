@@ -55,10 +55,10 @@ struct CommandBar: View {
                 model.goUp()
             }
 
-            if let name = model.trashingName {
+            if let what = model.trashingWhat {
                 ProgressView()
                     .controlSize(.small)
-                Text("Moving “\(name)” to the Trash…")
+                Text("Moving \(what) to the Trash…")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

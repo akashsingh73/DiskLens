@@ -236,15 +236,32 @@ struct DisplayPrefs: DynamicProperty {
 
 // MARK: - Formatting
 
+/// Numbers are written the way the Mac's region writes them ("1,234.5" or "1 234,5"), sizes and
+/// percentages as well as counts, and follow a change of region while DiskLens is open.
 enum SizeFormat {
-    private static let countFormatter: NumberFormatter = {
+    private static let countFormatter = decimalFormatter(places: 0)
+
+    /// One for each number of decimal places, 0 to 3.
+    private static let placesFormatters = (0...3).map { decimalFormatter(places: $0) }
+
+    private static func decimalFormatter(places: Int, locale: Locale = .autoupdatingCurrent) -> NumberFormatter {
         let formatter = NumberFormatter()
+        formatter.locale = locale
         formatter.numberStyle = .decimal
+        formatter.minimumFractionDigits = places
+        formatter.maximumFractionDigits = places
         return formatter
-    }()
+    }
 
     static func count(_ number: Int) -> String {
         countFormatter.string(from: NSNumber(value: number)) ?? String(number)
+    }
+
+    /// `value` with `decimals` places (0 to 3). `locale` is for the tests; the Mac's region otherwise.
+    static func decimal(_ value: Double, decimals: Int, locale: Locale? = nil) -> String {
+        let places = max(0, min(decimals, 3))
+        let formatter = locale.map { decimalFormatter(places: places, locale: $0) } ?? placesFormatters[places]
+        return formatter.string(from: NSNumber(value: value)) ?? String(format: "%.\(places)f", value)
     }
 
     /// A count with its noun: "1 file", "2,048 files". `plural` defaults to `singular` + "s".
@@ -268,14 +285,12 @@ enum SizeFormat {
             }
         }
         if exponent == 0 { return count(Int(value)) + " B" }
-        let places = max(0, min(decimals, 3))
         let scaled = Double(value) / pow(k, Double(exponent))
-        return String(format: "%.\(places)f", scaled) + " " + names[exponent]
+        return decimal(scaled, decimals: decimals) + " " + names[exponent]
     }
 
     static func percent(_ fraction: Double, decimals: Int = 1) -> String {
-        let places = max(0, min(decimals, 3))
-        return String(format: "%.\(places)f", fraction * 100) + " %"
+        decimal(fraction * 100, decimals: decimals) + " %"
     }
 }
 

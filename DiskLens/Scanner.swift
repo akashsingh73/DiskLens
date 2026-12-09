@@ -49,9 +49,9 @@ enum DiskThreads {
 /// Thread-safe progress counters and the cancel flag for one scan.
 final class ScanProgress: @unchecked Sendable {
     enum Phase: Sendable {
-        /// Reading the first two levels, which decides how the rest is split up.
+        /// Reading the folder itself: its own files, and the folders in it, which are split up next.
         case listing
-        /// Reading the folders below those, several at a time.
+        /// Reading the folders in it, several at a time.
         case reading
         /// All folders read; adding up the totals.
         case finishing
@@ -455,13 +455,16 @@ final class WorkQueue: @unchecked Sendable {
         return waiting > 0 && jobs.isEmpty && !stopped
     }
 
-    /// Queues a folder (part of one being read) for an idle worker; returns its id.
+    /// Queues a folder (part of one being read) for an idle worker; returns its id. `after`
+    /// puts it behind the folders already queued rather than first in line.
     @discardableResult
-    func add(_ folder: CloudFolder) -> Int {
+    func add(_ folder: CloudFolder, after: Bool = false) -> Int {
         condition.lock()
         let id = nextID
         nextID += 1
-        jobs.append(Job(id: id, folder: folder, handedOff: true))
+        let job = Job(id: id, folder: folder, handedOff: true)
+        // Taken from the end of the list.
+        if after { jobs.insert(job, at: 0) } else { jobs.append(job) }
         condition.signal()
         condition.unlock()
         return id

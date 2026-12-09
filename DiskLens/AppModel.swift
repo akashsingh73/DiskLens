@@ -77,8 +77,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var errorText = ""
     @Published private(set) var errorTitle = "Couldn't scan"
     @Published var showingUnreadable = false
-    /// The folder being moved to the Trash, while its files are counted for File Types and Ages.
-    @Published private(set) var trashingName: String?
+    /// What is being moved to the Trash ("“Caches”", "12 items"), while the files of the folders
+    /// are counted for File Types and Ages and it is moved.
+    @Published private(set) var trashingWhat: String?
     /// A file Details should select once it lists the folder being shown (a search result).
     @Published private(set) var fileToHighlight: String?
 
@@ -194,18 +195,18 @@ final class AppModel: ObservableObject {
     static let quickTargets: [Target] = [
         Target(title: "Home Folder", systemImage: "house", path: NSHomeDirectory()),
         Target(title: "Applications", systemImage: "square.grid.2x2", path: "/Applications"),
-        Target(title: FileManager.default.displayName(atPath: "/"), systemImage: "internaldrive", path: "/"),
+        Target(title: DisplayNames.startupDisk, systemImage: "internaldrive", path: "/"),
     ]
 
     // MARK: - Scanning
 
-    /// Scans a folder. The tree appears as soon as the first two levels are read (a fraction of a
-    /// second); the folders below fill in as they finish, then any folders only in the cloud are
+    /// Scans a folder. The tree appears as soon as the folder itself is read (a fraction of a
+    /// second); the folders in it fill in as they finish, then any folders only in the cloud are
     /// read in the background (unless Settings says to skip them).
     func scan(path requested: String) {
         guard !isScanning else { return }
         // A folder being moved to the Trash is taken out of the tree once its files are counted.
-        guard trashingName == nil else {
+        guard !trashBusy else {
             NSSound.beep()
             return
         }
@@ -293,7 +294,7 @@ final class AppModel: ObservableObject {
     /// How long a scan goes without reading anything before it says it's waiting for the disk.
     static let stallAfter: TimeInterval = 4
 
-    /// The first two levels are read: show the tree, with the folders below still to come.
+    /// The folder itself is read: show the tree, with the folders in it still to come.
     private func show(_ tree: ScanResult, progress: ScanProgress) {
         guard progress === activeProgress else { return }
         liveScan = tree
@@ -438,7 +439,7 @@ final class AppModel: ObservableObject {
     /// False if there was nothing to read, or it can't start now.
     @discardableResult
     func readCloudFolders() -> Bool {
-        guard let scan = result, scan.isComplete, !isScanning, cloudProgress == nil, trashingName == nil else { return false }
+        guard let scan = result, scan.isComplete, !isScanning, cloudProgress == nil, !trashBusy else { return false }
         let folders = scan.cloudFolders.filter { $0.node.cloudOnly }
         guard !folders.isEmpty else { return false }
         let progress = ScanProgress()
@@ -693,45 +694,204 @@ final class AppModel: ObservableObject {
         showingError = true
     }
 
-    /// Moves a folder to the Trash and takes it out of the scan, including the File Types and
-    /// Ages totals. Those come from the folder's files, which are read again while the user
-    /// answers the confirmation (the scan keeps only folder totals), using the scan's rules.
+    /// Something to move to the Trash: a folder of the scan, or a file in one of its folders.
+    enum TrashItem {
+        case folder(Node)
+        /// `uncountedLink` is set for a hard link whose space the scan counted through another link.
+        case file(path: String, size: Int64, allocated: Int64, modified: Int64, uncountedLink: FileKey?)
+
+        var path: String {
+            switch self {
+            case .folder(let node): return node.path
+            case .file(let path, _, _, _, _): return path
+            }
+        }
+
+        var name: String { (path as NSString).lastPathComponent }
+
+        /// The order the scan takes them out in: hard links whose space is counted through another
+        /// link first, then folders, then files. Each then finds the scan as the ones before it left
+        /// it: a link counted from now on because another went (see `ScanResult.removeFile`) is
+        /// never one that is going too.
+        fileprivate var order: Int {
+            switch self {
+            case .file(_, _, _, _, let uncountedLink?): _ = uncountedLink; return 0
+            case .folder: return 1
+            case .file: return 2
+            }
+        }
+    }
+
+    /// Asking about or moving things to the Trash: a second request waits (beeps) meanwhile.
+    private var preparingTrash = false
+    private var trashBusy: Bool { preparingTrash || trashingWhat != nil }
+
+    /// Moves a folder to the Trash (see `trash(_:)`).
     func trash(node: Node) {
+        trash([.folder(node)])
+    }
+
+    /// Moves a file to the Trash (see `trash(_:)`).
+    func trashFile(path: String, size: Int64, allocated: Int64, modified: Int64, uncountedLink: FileKey? = nil) {
+        trash([.file(path: path, size: size, allocated: allocated, modified: modified, uncountedLink: uncountedLink)])
+    }
+
+    /// Moves everything in `folder` to the Trash but not the folder itself: for the folders macOS
+    /// keeps, like ~/Library/Caches, which can't go. `advice` is said when asking.
+    func trashContents(of folder: Node, advice: String? = nil) {
         guard !isReadingTree else { return explainWaitForScan() }
-        guard trashingName == nil, node.kind == .directory, node.parent != nil,
-              let scan = result, belongsToCurrentScan(node) else {
+        guard !trashBusy, folder.kind == .directory, let scan = result, belongsToCurrentScan(folder) else {
             NSSound.beep()
             return
         }
-        let path = node.path
-        let folders = FileTally.folders(in: node, path: path)
-        let now = scan.scanTime
-        let reading = ScanProgress()
-        let counting = Task {
-            await DiskThreads.value { CountedFiles.read(folders, now: now, progress: reading) }
+        let path = folder.path
+        let uncounted = folder.uncountedLinks
+        preparingTrash = true
+        Task { @MainActor in
+            // The tree has the folder's own files only as totals: they are listed from the disk.
+            let files = await DiskThreads.value { FolderReader.files(in: path, uncounted: uncounted) ?? [] }
+            preparingTrash = false
+            guard result === scan, belongsToCurrentScan(folder) else { return }
+            let folders = folder.children.filter { $0.kind == .directory }.map(TrashItem.folder)
+            let items = folders + files.map { file in
+                TrashItem.file(path: (path as NSString).appendingPathComponent(file.name), size: file.facts.size,
+                               allocated: file.facts.allocated, modified: file.facts.modified,
+                               uncountedLink: file.counted ? nil : file.facts.key)
+            }
+            guard !items.isEmpty else {
+                NSSound.beep()
+                return
+            }
+            trash(items, contentsOf: folder, advice: advice)
         }
-        guard FileActions.confirmTrash(path: path, sizeText: SizeFormat.bytes(node.allocated)) else {
-            reading.cancel()
+    }
+
+    /// Moves `requested` to the Trash after asking once, and takes it out of the scan, including
+    /// the File Types and Ages totals. Those come from each folder's files, which are read again
+    /// while the user answers (the scan keeps only folder totals), using the scan's rules.
+    ///
+    /// What DiskLens won't move (see `FileActions.refusal(for:)`) and what macOS won't let go
+    /// (`FileActions.refusalOnDisk`) is found out first, before anything is counted, and stays;
+    /// what can't be moved after all is said at the end. `contentsOf`: everything in that folder.
+    func trash(_ requested: [TrashItem], contentsOf container: Node? = nil, advice: String? = nil) {
+        guard !isReadingTree else { return explainWaitForScan() }
+        guard !trashBusy, let scan = result else {
+            NSSound.beep()
             return
         }
-        trashingName = node.name
+        // Only the scan's own folders, and nothing twice: what is inside a folder goes with it.
+        let items = Self.outermost(requested.filter { item in
+            guard case .folder(let node) = item else { return true }
+            return node.kind == .directory && node.parent != nil && !node.pending && !node.otherVolume
+                && belongsToCurrentScan(node)
+        })
+        guard !items.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        preparingTrash = true
         Task { @MainActor in
-            let files = await Self.counted(counting, progress: reading, path: path)
-            trashingName = nil
-            guard await FileActions.moveToTrash(path: path) else { return }
-            Log.files.info("Moved folder to Trash: \(path, privacy: .public)")
-            // A rescan may have replaced the tree while the files were being counted.
-            guard result === scan, let parent = node.parent, belongsToCurrentScan(node) else { return }
-            if let current = selection, current === node || current.isInside(node) {
-                selection = parent
+            // Asking the disk about each item (what macOS allows, hard links) happens off the main thread.
+            let paths = items.map(\.path)
+            let linkChecks = items.map { item -> Bool in
+                if case .file(_, _, _, _, nil) = item { return true }
+                return false
             }
-            backStack.removeAll { $0 === node || $0.isInside(node) }
-            forwardStack.removeAll { $0 === node || $0.isInside(node) }
-            if let previous = cameFrom, previous === node || previous.isInside(node) {
-                cameFrom = nil
+            let checks = await DiskThreads.value {
+                zip(paths, linkChecks).map { FileActions.check($0, findLink: $1) }
             }
+            guard result === scan else {
+                preparingTrash = false
+                return
+            }
+            var movable: [(item: TrashItem, check: FileActions.TrashCheck)] = []
+            var refused: [(name: String, reason: String)] = []
+            for (item, check) in zip(items, checks) {
+                if let reason = check.refusal {
+                    refused.append((item.name, reason))
+                } else {
+                    movable.append((item, check))
+                }
+            }
+            guard !movable.isEmpty else {
+                preparingTrash = false
+                FileActions.explainRefusal(refused)
+                return
+            }
+            movable = movable.enumerated()
+                .sorted { ($0.element.item.order, $0.offset) < ($1.element.item.order, $1.offset) }
+                .map(\.element)
+
+            // The folders' files are counted while the user reads the question.
+            let now = scan.scanTime
+            let tallies = movable.map { entry -> [TallyFolder] in
+                guard case .folder(let node) = entry.item else { return [] }
+                return FileTally.folders(in: node, path: node.path)
+            }
+            let reading = ScanProgress()
+            let counting = Task {
+                await DiskThreads.value {
+                    tallies.map { $0.isEmpty ? CountedFiles() : CountedFiles.read($0, now: now, progress: reading) }
+                }
+            }
+
+            var freed: Int64 = 0
+            var freesNothing = true
+            for entry in movable {
+                switch entry.item {
+                case .folder(let node):
+                    freed += node.allocated
+                    freesNothing = false
+                case .file(let path, _, let allocated, _, let uncountedLink):
+                    let folder = scan.root.descendant(atPath: (path as NSString).deletingLastPathComponent)
+                    let elsewhere = uncountedLink != nil
+                        || entry.check.link.flatMap { scan.folderHoldingLink(to: $0, near: folder) } != nil
+                    if !elsewhere {
+                        freed += allocated
+                        freesNothing = false
+                    }
+                }
+            }
+            let question = FileActions.TrashQuestion(
+                names: movable.map(\.item.name), container: container?.name, sizeText: SizeFormat.bytes(freed),
+                freesNothing: freesNothing, left: refused.count, cloud: movable.compactMap(\.check.cloud),
+                advice: advice)
+            preparingTrash = false
+            guard FileActions.confirmTrash(question) else {
+                reading.cancel()
+                return
+            }
+
+            trashingWhat = container.map { "everything in “\($0.name)”" }
+                ?? (movable.count == 1 ? "“\(movable[0].item.name)”" : SizeFormat.count(movable.count, "item"))
+            let counted = await Self.counted(counting, progress: reading, folders: movable.count)
+            let movePaths = movable.map(\.item.path)
+            let errors = await DiskThreads.value { movePaths.map(FileActions.moveToTrash) }
+            trashingWhat = nil
+
+            var failed: [(name: String, error: any Error)] = []
+            for (entry, error) in zip(movable, errors) {
+                if let error { failed.append((entry.item.name, error)) }
+            }
+            defer { FileActions.explainFailures(failed) }
+            // A rescan may have replaced the tree meanwhile: it no longer has them, or soon won't.
+            guard result === scan else { return }
             let topFiles = Set(scan.topFiles.map(\.path))
-            let kept = scan.removeFolder(node, path: path, files: files)
+            var kept: [(file: LinkedFile, folder: Node)] = []
+            for (index, entry) in movable.enumerated() where errors[index] == nil {
+                switch entry.item {
+                case .folder(let node):
+                    Log.files.info("Moved folder to Trash: \(entry.item.path, privacy: .public)")
+                    guard node.parent != nil, belongsToCurrentScan(node) else { continue }
+                    leave(node)
+                    kept += scan.removeFolder(node, path: entry.item.path, files: counted[index])
+                case .file(let path, let size, let allocated, let modified, let uncountedLink):
+                    Log.files.info("Moved file to Trash: \(path, privacy: .public)")
+                    let folder = scan.root.descendant(atPath: (path as NSString).deletingLastPathComponent)
+                    trashedFile(path, scan: scan, folder: folder, size: size, allocated: allocated, modified: modified,
+                                uncountedLink: uncountedLink, link: entry.check.link)
+                }
+            }
             showInTopFiles(kept.filter { topFiles.contains($0.file.path) }, of: scan)
             refreshChanges()
             refreshVolumes()
@@ -739,15 +899,44 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The items not inside another of them, each once (a folder takes what is in it along).
+    private static func outermost(_ items: [TrashItem]) -> [TrashItem] {
+        var folders = Set<String>()
+        for case .folder(let node) in items { folders.insert(node.path) }
+        var seen = Set<String>()
+        return items.filter { item in
+            guard seen.insert(item.path).inserted else { return false }
+            var above = (item.path as NSString).deletingLastPathComponent
+            while above.count > 1 {
+                if folders.contains(above) { return false }
+                above = (above as NSString).deletingLastPathComponent
+            }
+            return true
+        }
+    }
+
+    /// A folder going to the Trash: nothing may point at it, or at anything in it, any more.
+    private func leave(_ node: Node) {
+        if let current = selection, current === node || current.isInside(node), let parent = node.parent {
+            selection = parent
+        }
+        backStack.removeAll { $0 === node || $0.isInside(node) }
+        forwardStack.removeAll { $0 === node || $0.isInside(node) }
+        if let previous = cameFrom, previous === node || previous.isInside(node) {
+            cameFrom = nil
+        }
+    }
+
     /// How long counting a folder's files for the Trash may go without reading any, before it is
     /// given up: the disk has stopped answering (a network drive gone, say).
     static let countGivesUpAfter: TimeInterval = 20
 
-    /// The files `counting` counts, or none if the disk stops answering (see `countGivesUpAfter`).
-    /// The folder is still moved to the Trash then, and its space taken out of the scan; only File
-    /// Types and Ages keep its files, rather than the window waiting for good to move it.
-    private static func counted(_ counting: Task<CountedFiles, Never>, progress: ScanProgress,
-                                path: String) async -> CountedFiles {
+    /// The files `counting` counts for each of `folders` items, or none if the disk stops answering
+    /// (see `countGivesUpAfter`). The folders are still moved to the Trash then, and their space
+    /// taken out of the scan; only File Types and Ages keep their files, rather than the window
+    /// waiting for good to move them.
+    private static func counted(_ counting: Task<[CountedFiles], Never>, progress: ScanProgress,
+                                folders: Int) async -> [CountedFiles] {
         let done = ScanProgress()      // its cancel flag says the count is done
         Task {
             _ = await counting.value
@@ -763,69 +952,36 @@ final class AppModel: ObservableObject {
                 lastRead = Date()
             } else if Date().timeIntervalSince(lastRead) > countGivesUpAfter {
                 progress.cancel()
-                Log.files.error("Counting the files of \(path, privacy: .public) stopped: the disk isn't answering. File Types and Ages keep them.")
-                return CountedFiles()
+                Log.files.error("Counting the files of folders for the Trash stopped: the disk isn't answering. File Types and Ages keep them.")
+                return Array(repeating: CountedFiles(), count: folders)
             }
         }
         return await counting.value
     }
 
-    /// Moves one file to the Trash and takes it out of the scan. `uncountedLink` is set for a hard
-    /// link whose space the scan counted through another link: the totals don't change for it.
-    /// Nor do they for a file the scan counted that has another link in the scan: that one is
-    /// counted from now on (see `ScanResult.removeFile`).
-    func trashFile(path: String, size: Int64, allocated: Int64, modified: Int64, uncountedLink: FileKey? = nil) {
-        guard !isReadingTree else { return explainWaitForScan() }
-        guard trashingName == nil else {
-            NSSound.beep()
+    /// Takes a file moved to the Trash out of the scan (see `ScanResult.removeFile`), and out of
+    /// everything that points at its "[Files]" entry once the folder has no files left.
+    private func trashedFile(_ path: String, scan: ScanResult, folder: Node?, size: Int64, allocated: Int64,
+                             modified: Int64, uncountedLink: FileKey?, link: FileKey?) {
+        guard let folder else {
+            scan.topFiles.removeAll { $0.path == path }
             return
         }
-        let scan = result
-        let folder = scan?.root.descendant(atPath: (path as NSString).deletingLastPathComponent)
-        Task { @MainActor in
-            // Asking the disk about the file, and moving it, happen off the main thread.
-            var link: FileKey?
-            if uncountedLink == nil {
-                link = await DiskThreads.value {
-                    var st = stat()
-                    return lstat(path, &st) == 0 && st.st_nlink > 1 ? FileFacts(st).key : nil
-                }
+        let wasTopFile = scan.topFiles.contains { $0.path == path }
+        let holder = scan.removeFile(path, in: folder, size: size, allocated: allocated, modified: modified,
+                                     uncountedLink: uncountedLink, link: link)
+        if folder.ownFileCount == 0 {
+            // The folder's "[Files]" entry is gone: don't leave anything pointing at it.
+            if let current = selection, current.kind == .files, current.parent === folder {
+                selection = folder
             }
-            guard result === scan else { return }
-            let freesNothing = uncountedLink != nil
-                || link.flatMap { scan?.folderHoldingLink(to: $0, near: folder) } != nil
-            guard FileActions.confirmTrash(path: path, sizeText: SizeFormat.bytes(allocated), extraHardLink: freesNothing),
-                  await FileActions.moveToTrash(path: path) else { return }
-            Log.files.info("Moved file to Trash: \(path, privacy: .public)")
-            // A rescan may have replaced the tree meanwhile: it no longer has the file, or soon won't.
-            guard result === scan else { return }
-            trashedFile(path, scan: scan, folder: folder, size: size, allocated: allocated, modified: modified,
-                        uncountedLink: uncountedLink, link: link)
+            backStack.removeAll { $0.kind == .files && $0.parent === folder }
+            forwardStack.removeAll { $0.kind == .files && $0.parent === folder }
         }
-    }
-
-    private func trashedFile(_ path: String, scan: ScanResult?, folder: Node?, size: Int64, allocated: Int64,
-                             modified: Int64, uncountedLink: FileKey?, link: FileKey?) {
-        if let scan, let folder {
-            let wasTopFile = scan.topFiles.contains { $0.path == path }
-            let holder = scan.removeFile(path, in: folder, size: size, allocated: allocated, modified: modified,
-                                         uncountedLink: uncountedLink, link: link)
-            if folder.ownFileCount == 0 {
-                // The folder's "[Files]" entry is gone: don't leave anything pointing at it.
-                if let current = selection, current.kind == .files, current.parent === folder {
-                    selection = folder
-                }
-                backStack.removeAll { $0.kind == .files && $0.parent === folder }
-                forwardStack.removeAll { $0.kind == .files && $0.parent === folder }
-            }
-            if wasTopFile, let holder, let link {
-                let file = LinkedFile(path: path, key: link, size: size, allocated: allocated, modified: modified)
-                showInTopFiles([(file, holder)], of: scan)
-            }
+        if wasTopFile, let holder, let link {
+            let file = LinkedFile(path: path, key: link, size: size, allocated: allocated, modified: modified)
+            showInTopFiles([(file, holder)], of: scan)
         }
-        refreshChanges()
-        refreshVolumes()
-        version += 1
     }
 
     /// Largest files moved to the Trash whose space is still taken through another hard link, now
@@ -853,7 +1009,14 @@ final class AppModel: ObservableObject {
 
     struct VolumeInfo: Equatable, Sendable {
         let total: Int64
+        /// Free space as Finder counts it: really free, plus what macOS can free up on its own.
         let available: Int64
+        /// Of `available`, what macOS frees up on its own when space runs low (purgeable): local
+        /// Time Machine snapshots, iCloud files it can download again, caches. 0 when unknown.
+        var purgeable: Int64 = 0
+
+        /// Really free right now.
+        var free: Int64 { available - purgeable }
     }
 
     /// Looks up `volume` and `startupVolume` again, in the background.
@@ -892,7 +1055,8 @@ final class AppModel: ObservableObject {
         // "For important usage" also counts space macOS can free up on its own (purgeable files), as
         // Finder does, but external drives report it as 0: there the plain free space is the right one.
         let important = values.volumeAvailableCapacityForImportantUsage ?? 0
-        let available = important > 0 ? important : Int64(values.volumeAvailableCapacity ?? 0)
-        return VolumeInfo(total: Int64(total), available: available)
+        let free = Int64(values.volumeAvailableCapacity ?? 0)
+        guard important > 0 else { return VolumeInfo(total: Int64(total), available: free) }
+        return VolumeInfo(total: Int64(total), available: important, purgeable: max(0, important - free))
     }
 }

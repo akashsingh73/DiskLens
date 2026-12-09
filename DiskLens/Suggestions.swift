@@ -3,23 +3,32 @@ import SwiftUI
 // MARK: - Finding reclaimable places
 
 /// Well-known places that often hold space you can get back: Xcode's build products, caches,
-/// JavaScript packages, device backups, Docker's data and the Trash. They are looked up in the
-/// scan's own tree, so nothing is read from disk, and only places inside the scan are found.
+/// downloads of developer tools, JavaScript packages, device backups, Docker's data, macOS
+/// installers and the Trash. They are looked up in the scan's own tree, so nothing is read from
+/// disk, and only places inside the scan are found.
 enum Suggestions {
     enum Kind: String, CaseIterable, Sendable {
-        case derivedData, archives, deviceSupport, simulators, caches, homebrew, nodeModules, backups, docker, trash
+        case derivedData, archives, deviceSupport, simulators, simulatorCaches, caches, homebrew, npm, gradle, maven,
+             cargo, toolCaches, nodeModules, backups, docker, installers, trash
 
         var title: String {
             switch self {
             case .derivedData: return "Xcode DerivedData"
             case .archives: return "Xcode Archives"
-            case .deviceSupport: return "iOS Device Support"
+            case .deviceSupport: return "Device Support"
             case .simulators: return "Simulator Devices"
+            case .simulatorCaches: return "Simulator Caches"
             case .caches: return "Caches"
             case .homebrew: return "Homebrew Cache"
+            case .npm: return "npm Cache"
+            case .gradle: return "Gradle Caches"
+            case .maven: return "Maven Repository"
+            case .cargo: return "Cargo Registry"
+            case .toolCaches: return "Command-Line Tool Caches"
             case .nodeModules: return "node_modules"
             case .backups: return "iPhone and iPad Backups"
             case .docker: return "Docker Data"
+            case .installers: return "macOS Installers"
             case .trash: return "Trash"
             }
         }
@@ -29,13 +38,20 @@ enum Suggestions {
             switch self {
             case .derivedData: return "Build products and indexes. Xcode makes them again on the next build."
             case .archives: return "Builds made with Product ▸ Archive. Keep any you still need for crash reports."
-            case .deviceSupport: return "Debug symbols copied from devices you connected. Xcode copies them again when needed."
+            case .deviceSupport: return "Debug symbols copied from iPhones, Apple Watches and other devices you connected. Xcode copies them again when needed."
             case .simulators: return "Simulators and the apps on them. Quit Simulator first; Xcode can create new ones."
+            case .simulatorCaches: return "Files Simulator keeps for each system version to start faster. It makes them again when needed."
             case .caches: return "Files apps keep to start faster. They're rebuilt as needed; quit apps first."
             case .homebrew: return "Downloads of packages Homebrew has already installed, like brew cleanup removes."
+            case .npm: return "Packages npm and npx downloaded. npm downloads them again when needed."
+            case .gradle: return "Libraries and build files Gradle downloaded or made. It gets them again on the next build; stop Gradle first."
+            case .maven: return "Libraries Maven downloaded. It downloads them again on the next build."
+            case .cargo: return "Crates Cargo downloaded, and their sources. It downloads them again when needed."
+            case .toolCaches: return "Downloads of command-line tools, such as pip's packages and Hugging Face's models. They're fetched again when needed; check for big models you still use."
             case .nodeModules: return "JavaScript packages for your projects. npm install (or yarn, pnpm) brings them back."
             case .backups: return "Backups Finder made of your devices. Old ones are easy to forget; check before removing."
             case .docker: return "Docker Desktop's images, containers and volumes. Quit Docker first; it starts empty."
+            case .installers: return "Installers for macOS, left from an upgrade or downloaded. The App Store can download them again."
             case .trash: return "Things you already deleted. Empty the Trash in Finder to free this space."
             }
         }
@@ -46,33 +62,57 @@ enum Suggestions {
             case .archives: return "archivebox"
             case .deviceSupport: return "cable.connector"
             case .simulators: return "apps.iphone"
+            case .simulatorCaches: return "square.stack.3d.up"
             case .caches: return "tray.full"
             case .homebrew: return "mug"
+            case .npm: return "arrow.down.circle"
+            case .gradle: return "gearshape.2"
+            case .maven: return "books.vertical"
+            case .cargo: return "tray.and.arrow.down"
+            case .toolCaches: return "terminal"
             case .nodeModules: return "shippingbox"
             case .backups: return "ipad.and.iphone"
             case .docker: return "cube.box"
+            case .installers: return "arrow.down.app"
             case .trash: return "trash"
             }
         }
 
-        /// Where it lives, relative to the home folder. nil for node_modules, which can be anywhere.
-        var homePath: String? {
+        /// Where it lives, relative to the home folder: one folder, or several of the same kind
+        /// (Device Support has one for each kind of device). None for node_modules, which can be
+        /// anywhere, and for macOS installers, which are in /Applications.
+        var homePaths: [String] {
             switch self {
-            case .derivedData: return "Library/Developer/Xcode/DerivedData"
-            case .archives: return "Library/Developer/Xcode/Archives"
-            case .deviceSupport: return "Library/Developer/Xcode/iOS DeviceSupport"
-            case .simulators: return "Library/Developer/CoreSimulator/Devices"
-            case .caches: return "Library/Caches"
-            case .homebrew: return "Library/Caches/Homebrew"
-            case .nodeModules: return nil
-            case .backups: return "Library/Application Support/MobileSync/Backup"
-            case .docker: return "Library/Containers/com.docker.docker"
-            case .trash: return ".Trash"
+            case .derivedData: return ["Library/Developer/Xcode/DerivedData"]
+            case .archives: return ["Library/Developer/Xcode/Archives"]
+            case .deviceSupport:
+                return ["iOS", "watchOS", "tvOS", "visionOS", "macOS"].map { "Library/Developer/Xcode/\($0) DeviceSupport" }
+            case .simulators: return ["Library/Developer/CoreSimulator/Devices"]
+            case .simulatorCaches: return ["Library/Developer/CoreSimulator/Caches"]
+            case .caches: return ["Library/Caches"]
+            case .homebrew: return ["Library/Caches/Homebrew"]
+            // Only the downloads: ~/.m2 also holds Maven's settings, ~/.cargo the tools Cargo installed.
+            case .npm: return [".npm"]
+            case .gradle: return [".gradle/caches"]
+            case .maven: return [".m2/repository"]
+            case .cargo: return [".cargo/registry"]
+            case .toolCaches: return [".cache"]
+            case .nodeModules, .installers: return []
+            case .backups: return ["Library/Application Support/MobileSync/Backup"]
+            case .docker: return ["Library/Containers/com.docker.docker"]
+            case .trash: return [".Trash"]
             }
         }
 
         /// The Trash itself can't go to the Trash: it is emptied from Finder.
         var canTrash: Bool { self != .trash }
+
+        /// macOS doesn't let the folder itself be deleted (it keeps ~/Library/Caches): what is inside
+        /// it goes to the Trash instead.
+        var trashesContents: Bool { self == .caches }
+
+        /// What one of its places is called when there are several: "3 folders", "2 installers".
+        var placeName: String { self == .installers ? "installer" : "folder" }
     }
 
     struct Suggestion: Identifiable {
@@ -94,23 +134,37 @@ enum Suggestions {
     /// Everything worth suggesting in a scan, largest first. `home` is the user's home folder.
     static func find(in root: Node, home: String) -> [Suggestion] {
         var found: [Suggestion] = []
+        func suggest(_ kind: Kind, _ nodes: [Node]) {
+            guard !nodes.isEmpty else { return }
+            let largest = nodes.sorted { $0.allocated > $1.allocated }
+            found.append(Suggestion(kind: kind, nodes: largest, allocated: largest.reduce(0) { $0 + $1.allocated }))
+        }
         for kind in Kind.allCases {
-            guard let relative = kind.homePath else { continue }
-            for path in candidatePaths(home + "/" + relative) {
-                guard let node = root.descendant(atPath: path) else { continue }
-                // The scan's own top folder can't be moved to the Trash or opened from here.
-                if node !== root, node.kind == .directory, node.allocated > 0 {
-                    found.append(Suggestion(kind: kind, nodes: [node], allocated: node.allocated))
+            var nodes: [Node] = []
+            for relative in kind.homePaths {
+                for path in candidatePaths(home + "/" + relative) {
+                    guard let node = root.descendant(atPath: path) else { continue }
+                    // The scan's own top folder can't be moved to the Trash or opened from here.
+                    if node !== root, node.kind == .directory, node.allocated > 0 { nodes.append(node) }
+                    break
                 }
-                break
             }
+            suggest(kind, nodes)
         }
-        let packages = nodeModules(in: root)
-        if !packages.isEmpty {
-            found.append(Suggestion(kind: .nodeModules, nodes: packages,
-                                    allocated: packages.reduce(0) { $0 + $1.allocated }))
-        }
+        suggest(.nodeModules, nodeModules(in: root))
+        suggest(.installers, installers(in: root))
         return found.sorted { $0.allocated > $1.allocated }
+    }
+
+    /// The macOS installers in /Applications ("Install macOS Sequoia.app"), largest first.
+    static func installers(in root: Node) -> [Node] {
+        for path in candidatePaths("/Applications") {
+            guard let applications = root.descendant(atPath: path) else { continue }
+            return applications.children.filter {
+                $0.kind == .directory && $0.name.hasPrefix("Install macOS") && $0.name.hasSuffix(".app") && $0.allocated > 0
+            }.sorted { $0.allocated > $1.allocated }
+        }
+        return []
     }
 
     /// Where an absolute path can sit in a scan: as itself, and inside the startup disk's data
@@ -215,14 +269,20 @@ struct SuggestionsView: View {
                 if state.key?.result == key.result {
                     if state.items.isEmpty {
                         ContentUnavailableView("Nothing to suggest", systemImage: "checkmark.seal",
-                                               description: Text("This scan has none of the usual places that fill up: Xcode's build files, caches, node_modules, device backups, Docker's data, or a full Trash."))
+                                               description: Text("This scan has none of the usual places that fill up: Xcode's build files, caches, developer tools' downloads, node_modules, device backups, Docker's data, macOS installers, or a full Trash."))
                             .frame(maxWidth: .infinity)
                             .padding(.top, 30)
                     } else {
                         summary(scanTotal: scanTotal)
                         ForEach(state.items) { suggestion in
                             SuggestionRow(suggestion: suggestion, scanTotal: scanTotal, settings: settings,
-                                          listLimit: Self.listLimit, show: show) { model.trash(node: $0) }
+                                          listLimit: Self.listLimit, show: show) { node in
+                                if suggestion.kind.trashesContents {
+                                    model.trashContents(of: node, advice: "Apps make their caches again as needed; quit them first.")
+                                } else {
+                                    model.trash(node: node)
+                                }
+                            }
                         }
                     }
                 }
@@ -275,7 +335,7 @@ private struct SuggestionRow: View {
                         Text(kind.title)
                             .font(.headline)
                         if single == nil {
-                            Chip(text: SizeFormat.count(suggestion.nodes.count, "folder"), systemImage: "folder")
+                            Chip(text: SizeFormat.count(suggestion.nodes.count, kind.placeName), systemImage: "folder")
                         }
                     }
                     Text(kind.reason)
@@ -332,16 +392,19 @@ private struct SuggestionRow: View {
             }
             if suggestion.kind.canTrash {
                 Button(role: .destructive) { trash(node) } label: {
-                    Label("Move to Trash…", systemImage: "trash")
+                    Label(suggestion.kind.trashesContents ? "Move Contents to Trash…" : "Move to Trash…",
+                          systemImage: "trash")
                 }
             }
         }
         .controlSize(.small)
     }
 
-    /// A group (node_modules): a button to list its folders, each with its own actions.
+    /// Several places of one kind (node_modules, Device Support, installers): a button to list
+    /// them, each with its own actions.
     private var folderList: some View {
         let nodes = suggestion.nodes
+        let place = suggestion.kind.placeName
         return VStack(alignment: .leading, spacing: 6) {
             Button {
                 disclosure.expanded.toggle()
@@ -350,7 +413,7 @@ private struct SuggestionRow: View {
                     Image(systemName: "chevron.right")
                         .imageScale(.small)
                         .rotationEffect(.degrees(disclosure.expanded ? 90 : 0))
-                    Text(disclosure.expanded ? "Hide the folders" : "Show the \(SizeFormat.count(nodes.count, "folder"))")
+                    Text(disclosure.expanded ? "Hide the \(place)s" : "Show the \(SizeFormat.count(nodes.count, place))")
                 }
                 .foregroundStyle(.tint)
                 .contentShape(Rectangle())
@@ -367,7 +430,7 @@ private struct SuggestionRow: View {
                 }
                 if nodes.count > listLimit {
                     let rest = nodes.dropFirst(listLimit)
-                    Text("And \(SizeFormat.count(rest.count, "smaller folder")) (\(settings.bytes(rest.reduce(0) { $0 + $1.allocated })) in all)")
+                    Text("And \(SizeFormat.count(rest.count, "smaller " + place)) (\(settings.bytes(rest.reduce(0) { $0 + $1.allocated })) in all)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -397,10 +460,12 @@ private struct FolderLine: View {
     @StateObject private var hover = HoverState()
 
     var body: some View {
-        // node_modules folders are told apart by the project they belong to.
-        let project = node.parent.map { SuggestionRow.displayPath($0.path) } ?? node.name
+        // node_modules folders are told apart by the project they belong to, others by their names.
+        let project = node.name == "node_modules"
+            ? node.parent.map { SuggestionRow.displayPath($0.path) } ?? node.name
+            : node.name
         HStack(spacing: 8) {
-            Image(systemName: "folder")
+            Image(systemName: node.name.hasSuffix(".app") ? "app" : "folder")
                 .foregroundStyle(.secondary)
             Text(project)
                 .lineLimit(1)
@@ -445,11 +510,18 @@ extension Suggestions.Kind {
         case .archives: return Theme.color(6)
         case .deviceSupport: return Theme.color(7)
         case .simulators: return Theme.color(5)
+        case .simulatorCaches: return Theme.color(5)
         case .caches: return Theme.color(10)
         case .homebrew: return Theme.color(1)
+        case .npm: return Theme.color(9)
+        case .gradle: return Theme.color(11)
+        case .maven: return Theme.color(3)
+        case .cargo: return Theme.color(6)
+        case .toolCaches: return Theme.color(10)
         case .nodeModules: return Theme.color(2)
         case .backups: return Theme.color(3)
         case .docker: return Theme.color(4)
+        case .installers: return Theme.color(9)
         case .trash: return Theme.color(8)
         }
     }

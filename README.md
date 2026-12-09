@@ -62,19 +62,22 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
 
 ## Features
 
-- **Live results**: the folder tree, treemap and charts appear as soon as the top folders are listed and fill in
-  as each folder is read. The summary card shows how far the scan has got (as a percentage when there is an
-  earlier scan of the same folder, or for a whole disk) and which folders it is still reading, with Stop.
+- **Live results**: the folder tree, treemap and charts appear as soon as the scanned folder itself is listed, even
+  when it holds thousands of folders or is on a slow exFAT drive, and fill in as each folder is read. The summary
+  card shows how far the scan has got (as a percentage when there is an earlier scan of the same folder, or for a
+  whole disk) and which folders it is still reading, with Stop.
 - **Cloud folders** (iCloud Drive, Google Drive, Dropbox, OneDrive): folders you haven't opened yet are only in the
   cloud, and listing them means fetching from the internet, which can take minutes. DiskLens never waits for
   them during the scan: it reads everything on your Mac first, then fetches those folders in the background with
   their own progress bar, filling them in as they arrive. Settings ▸ Scanning can skip them instead ("Read Now"
   in the summary card fetches them later).
-- **Summary card**: the scan's total, how much of the disk it takes, and file and folder counts.
+- **Summary card**: the scan's total, how much of the disk it takes (and how much of the free space is purgeable,
+  space macOS frees up on its own), and file and folder counts.
 - **Folder tree** with a size bar on every row (scaled to the whole scan, or to the parent folder), bold for big
   folders, a `[Files]` entry for each folder's loose files, and an option to hide small items.
 - **Size modes**: a switch right above the tree shows On Disk (space really used), Size, file count, or % of
   parent, with a unit menu beside it (auto, B, KB, MB, GB, TB); decimal (like Finder) or binary units in Settings.
+  Numbers are written your region's way (1,234.5 in the US, 1.234,5 in Germany).
 - **Layout**: the folder tree takes about a quarter of the window and the views the rest. Drag the divider to
   change it; DiskLens remembers where you leave it, and resizing the window widens the views, not the tree.
 - **Details**: a sortable list with columns you can hide (right-click the header): On Disk, % of Parent, Size,
@@ -90,17 +93,25 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
   shows how much the whole folder changed. DiskLens compares the largest folders in the top four levels; a folder
   scanned before as part of a bigger scan is compared with that.
 - **Suggestions**: well-known places in the scan that often hold space you can get back, largest first: Xcode's
-  DerivedData, Archives, iOS Device Support and simulators, your Caches (and Homebrew's), every project's
-  `node_modules` (grouped, with a count), iPhone and iPad backups, Docker's data, and the Trash. Each says why it's
-  usually safe to remove, with buttons to reveal it in Finder, show it in DiskLens, or move it to the Trash.
-  `node_modules` folders inside apps, editor extensions, `Library` folders and other tools' folders are left out.
+  DerivedData, Archives, Device Support (for iPhones, Apple Watches and other devices) and simulators, Simulator's
+  caches, your Caches (and Homebrew's), what npm, Gradle, Maven and Cargo downloaded, other command-line tools'
+  caches (`~/.cache`), every project's `node_modules` (grouped, with a count), iPhone and iPad backups, Docker's
+  data, macOS installers in Applications, and the Trash. Each says why it's usually safe to remove, with buttons to
+  reveal it in Finder, show it in DiskLens, or move it to the Trash. For Caches, what's inside goes to the Trash
+  (macOS keeps the folder itself). `node_modules` folders inside apps, editor extensions, `Library` folders and
+  other tools' folders are left out.
 - **Search** (⌘F): find folders and files by name anywhere in the scan, largest first, with where each one is.
   Folders and Top Files show up as you type; other files turn up as DiskLens reads the scanned folders again in the
   background (a scan keeps only folder totals, not every file). Choose a result to go there.
 - **Recent scans** on the start screen, to scan a folder again with one click.
-- **Clean up safely**: right-click anything to reveal it in Finder, open it, Quick Look it, copy its path, or move
-  it to the Trash. DiskLens always asks first, never deletes outright, and refuses system folders and your home
-  folder. Every view updates without a rescan.
+- **Clean up safely**: right-click anything to reveal it in Finder, open it, Quick Look it, copy its path, or move it
+  to the Trash (⌘⌫ in the folder tree and Details). Select several in the folder tree, Details or Top Files (⌘-click
+  or ⇧-click) to do it to all of them at once. DiskLens always asks first, says how much space that frees, and never
+  deletes outright. It refuses system folders, your home folder and the folders macOS keeps in it (Documents, Library
+  and the rest), the folders holding all of iCloud Drive or a cloud storage account, and anything macOS won't let go
+  (locked, or with a "deny delete" rule like `~/Library/Caches`), saying why before it asks. For something in iCloud
+  Drive, Google Drive, Dropbox or OneDrive, it warns that the Trash takes it off your other devices too. Every view
+  updates without a rescan.
 
 ![The Chart view: a donut of a folder's largest items with a legend](docs/chart.jpg)
 
@@ -119,6 +130,8 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
 | Find a folder or file by name | ⌘F (or click Search at the top right), type part of the name, then ↑↓ and Return to go there |
 | Switch views | ⌘1 Details, ⌘2 Treemap, ⌘3 Chart, ⌘4 File Types, ⌘5 Top Files, ⌘6 Ages, ⌘7 History, ⌘8 Suggestions |
 | Preview a file | Select it in Details and press Space |
+| Select several items | ⌘-click or ⇧-click in the folder tree, Details or Top Files |
+| Move to the Trash | Right-click ▸ Move to Trash… (in the tree, Details, the treemap or Top Files), or select it in the tree or Details and press ⌘⌫; DiskLens asks first |
 | Show sizes, file counts or % of parent | The On Disk / Size / Files / % switch above the folder tree, with the unit menu beside it |
 | Make the tree wider or narrower | Drag the divider between the tree and the views |
 | Change bar colours, unit system, treemap detail | DiskLens ▸ Settings (⌘,) |
@@ -139,6 +152,9 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
 - A scan never leaves the disk it started on and never follows symbolic links.
 - Scanning the startup disk scans its data volume (`/System/Volumes/Data`), which holds everything you can change.
   The read-only macOS system volume is not included.
+- Free space is counted as Finder counts it, including purgeable space: what macOS frees up on its own when space
+  runs low (local Time Machine snapshots, iCloud files it can download again, caches). The bar in the summary card
+  shows that part apart.
 - Totals can still differ from System Settings, which also counts local Time Machine snapshots and purgeable
   space, and from files shared between APFS clones.
 
@@ -183,8 +199,10 @@ bash test.sh
 
 It first checks that the code compiles cleanly in the Swift 6 language mode, then builds a small folder tree in a
 temporary folder (hard links, symbolic links, a sparse file, unreadable folders, an old file), scans it, and checks
-the results, including against `du`. To compare real folders with `du` too, name them: `bash test.sh /Applications`.
-It needs only the Command Line Tools.
+the results, including against `du`. It also checks which folders DiskLens refuses to move to the Trash (with a
+lock and a "deny delete" rule on folders of its own), and scans a small exFAT disk image it makes with `hdiutil`
+(skipped where `hdiutil` can't make one). To compare real folders with `du` too, name them:
+`bash test.sh /Applications`. It needs only the Command Line Tools.
 
 A few rules keep DiskLens stable; please keep to them:
 
@@ -197,21 +215,30 @@ A few rules keep DiskLens stable; please keep to them:
 - **Threads**: the scan runs on background threads; everything on screen is updated on the main thread only.
   Once the tree is on screen it belongs to the main thread: scan workers read folders into trees of their own
   ("pieces", see `ScanEngine.stream`) and the main thread fills them in with `ScanResult.fillIn`.
-- **Speed**: a few workers share a queue of folders; a busy worker hands subfolders to idle ones (`WorkQueue`),
-  so lopsided folders don't leave workers idle. There are at most six (`ScanEngine.readers`): reading folders is
-  almost all work inside macOS's file system, where more threads only wait on each other. Scans in different
-  windows take turns at the same disk's readers (`DiskReaders`); a stopped scan gives its readers back at once,
-  even while its threads are still stuck on a busy disk. Sorting table rows goes
-  through `FastSort`, not `sorted(using:)`. Measure before and after any change to the scanner.
-- **Never wait on the disk where it can freeze things**: the main thread never reads the disk, and nothing that
-  does runs on Swift's shared `async` threads or in `concurrentPerform`. Scans, Details, Search, free space and
-  snapshots read on threads of their own (`DiskThreads`), so a drive that is busy, waking up or not answering
-  slows only what reads it. Stop lets go of a scan (or of reading cloud folders) at once rather than waiting for
-  its threads, and a scan that hasn't read anything for a few seconds says what it is waiting for. DiskLens raises
-  its open-file limit at launch (`OpenFileLimit`), so many windows at once never run out and miscount folders.
+- **Speed**: a scan reads the folder itself first and shows it; then a few workers share a queue of the folders in
+  it, listing each of those first and queueing the folders inside them behind the rest (`listFirst`), so the tree
+  appears in a moment even when the top holds thousands of folders. A busy worker hands subfolders to idle ones
+  (`WorkQueue`), so lopsided folders don't leave workers idle. Folders are read in one pass (`fts`), never file by
+  file: on exFAT, looking a file up by name searches the whole folder. There are at most six (`ScanEngine.readers`):
+  reading folders is almost all work inside macOS's file system, where more threads only wait on each other. Scans in
+  different windows take turns at the same disk's readers (`DiskReaders`); a stopped scan gives its readers back at
+  once, even while its threads are still stuck on a busy disk. Sorting table rows goes through `FastSort`, not
+  `sorted(using:)`. Measure before and after any change to the scanner.
+- **Never wait on the disk where it can freeze things**: the main thread never reads the disk, and nothing that does
+  runs on Swift's shared `async` threads or in `concurrentPerform`. Scans, Details, Search, free space, snapshots,
+  app icons, disk names and the Full Disk Access check read on threads of their own (`DiskThreads`), so a drive that
+  is busy, waking up or not answering slows only what reads it. Stop lets go of a scan (or of reading cloud folders)
+  at once rather than waiting for its threads, and a scan that hasn't read anything for a few seconds says what it is
+  waiting for. DiskLens raises its open-file limit at launch (`OpenFileLimit`), so many windows at once never run out
+  and miscount folders.
 - **Several copies of DiskLens at once** (`open -n`): the scan history and snapshots are changed under a file lock
   (`FileLock`), so copies saving at the same moment keep each other's scans, and each copy shows the others'.
-- **Never wait on the cloud during a scan**: scan threads run with cloud fetching turned off (`CloudFiles`).
+- **Never wait on the cloud during a scan**: scan and search threads run with cloud fetching turned off
+  (`CloudFiles`).
+- **Moving several things to the Trash** updates the scan in a set order (links counted elsewhere, then folders,
+  then files), so a file with hard links in several of them stays counted once (`AppModel.trash`).
+- **One version number**: the version and build number are set in the Xcode project (`MARKETING_VERSION`,
+  `CURRENT_PROJECT_VERSION`; in Xcode, the DiskLens target ▸ General ▸ Identity). `build.sh` reads them from there.
 - **Big folders stay responsive**: Details and the folder tree are AppKit tables, which only make the rows on
   screen, so a folder of 63,000 files lists in about a third of a second (SwiftUI's `Table` froze the window for
   over two seconds at 50,000 rows); keep them that way. Details reads a folder's files in one pass
@@ -231,9 +258,9 @@ A few rules keep DiskLens stable; please keep to them:
 
 | File | What it does |
 | --- | --- |
-| `build.sh`, `test.sh` | Build (and install) the app; run the tests |
-| `Tests/DiskLensTests.swift` | The tests |
-| `DiskLens/ScanEngine.swift`, `Scanner.swift` | The scanner: reads the top two levels, then scans branches in parallel with `fts` |
+| `build.sh`, `test.sh` | Build (and install) the app, numbered as in the Xcode project; run the tests |
+| `Tests/DiskLensTests.swift`, `TrashTests.swift`, `ExFATTests.swift` | The tests; what can be moved to the Trash, and several things at once; an exFAT disk image |
+| `DiskLens/ScanEngine.swift`, `Scanner.swift` | The scanner: reads the folder itself, then the folders in it in parallel with `fts` |
 | `DiskLens/Node.swift`, `ScanTypes.swift` | The folder tree and scan statistics |
 | `DiskLens/TreeOutline.swift` | The folder tree with size bars (AppKit outline view) |
 | `DiskLens/Navigation.swift` | The command bar (scan, back, forward, up, size mode, search) and the clickable path bar |
@@ -243,7 +270,7 @@ A few rules keep DiskLens stable; please keep to them:
 | `DiskLens/Settings.swift`, `SettingsView.swift` | Preferences and the Settings window |
 | `DiskLens/ContentView.swift`, `AppModel.swift`, `DiskLensApp.swift` | Window layout, tabs, summary card, start and scanning screens, navigation history, scan control, menus |
 | `DiskLens/Theme.swift` | The look: colour palette, cards, chips, icons for file types |
-| `DiskLens/Support.swift` | Logging, file type groups, Finder actions, Full Disk Access check, scan history |
+| `DiskLens/Support.swift` | Logging, file type groups, Finder actions, moving to the Trash (what's refused, the question asked), Full Disk Access check, scan history, disk names |
 | `DiskLens/FolderChanges.swift` | Folder snapshots, comparing two scans, and storing the snapshots |
 | `DiskLens/AppIcon.icns`, `Tools/make-icon.swift` | The app icon, and the script that draws it (`swift Tools/make-icon.swift`) |
 | `DiskLens/Info.plist` | The icon setting Xcode merges into its generated Info.plist (`build.sh` writes its own) |

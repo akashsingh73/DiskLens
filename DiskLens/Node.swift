@@ -16,7 +16,13 @@ final class Node: Identifiable, @unchecked Sendable {
     var children: [Node] = []
 
     /// Set only on the scan root: the absolute path that was scanned.
-    var rootPath: String?
+    var rootPath: String? {
+        get { extras?.rootPath }
+        set {
+            guard newValue != nil || extras != nil else { return }
+            changeExtras { $0.rootPath = newValue }
+        }
+    }
 
     // Totals for the whole branch.
     var size: Int64 = 0          // logical bytes (what the files say they contain)
@@ -47,9 +53,41 @@ final class Node: Identifiable, @unchecked Sendable {
     /// Hard links directly in this folder that were not counted, because the scan had already
     /// counted the same file through another link, and how many such links each file has here.
     /// nil when there are none (almost every folder).
-    private(set) var uncountedLinks: [FileKey: Int]?
+    private(set) var uncountedLinks: [FileKey: Int]? {
+        get { extras?.uncountedLinks }
+        set {
+            guard newValue != nil || extras != nil else { return }
+            changeExtras { $0.uncountedLinks = newValue }
+        }
+    }
 
-    private var cachedFilesNode: Node?
+    private var cachedFilesNode: Node? {
+        get { extras?.filesNode }
+        set {
+            guard newValue != nil || extras != nil else { return }
+            changeExtras { $0.filesNode = newValue }
+        }
+    }
+
+    /// What almost every folder leaves empty (the scan's path, uncounted hard links, the "[Files]"
+    /// entry once asked for), kept in a box of its own so the others don't make room for it. A scan
+    /// can hold a million folders: this took each from 192 bytes to 160.
+    private final class Extras {
+        var rootPath: String?
+        var uncountedLinks: [FileKey: Int]?
+        var filesNode: Node?
+
+        var isEmpty: Bool { rootPath == nil && uncountedLinks == nil && filesNode == nil }
+    }
+
+    private var extras: Extras?
+
+    /// Changes the box in place, making it when needed and letting it go once it's empty.
+    private func changeExtras(_ change: (Extras) -> Void) {
+        let box = extras ?? Extras()
+        change(box)
+        extras = box.isEmpty ? nil : box
+    }
 
     var id: ObjectIdentifier { ObjectIdentifier(self) }
 
@@ -159,10 +197,11 @@ final class Node: Identifiable, @unchecked Sendable {
 
     /// Called by the scanner for a hard link it skipped because the file was already counted.
     func noteUncountedLink(_ key: FileKey) {
-        var links = uncountedLinks ?? [:]
-        uncountedLinks = nil                  // keep one reference, so the change happens in place
-        links[key, default: 0] += 1
-        uncountedLinks = links
+        // Changed in place in the box, so a folder of many links doesn't copy its list each time.
+        changeExtras { box in
+            if box.uncountedLinks == nil { box.uncountedLinks = [:] }
+            box.uncountedLinks![key, default: 0] += 1
+        }
     }
 
     /// Uncounted hard links in this folder and every folder below it.

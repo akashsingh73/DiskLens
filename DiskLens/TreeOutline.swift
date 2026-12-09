@@ -11,7 +11,7 @@ struct TreeOutline: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(model: model, settings: settings) }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let outline = NSOutlineView()
+        let outline = TreeOutlineView()
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("tree"))
         column.resizingMask = .autoresizingMask
         outline.addTableColumn(column)
@@ -23,8 +23,11 @@ struct TreeOutline: NSViewRepresentable {
         outline.indentationPerLevel = 14
         outline.autoresizesOutlineColumn = false
         outline.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        outline.allowsMultipleSelection = false
+        // Several folders can be selected, to move them to the Trash together; Details shows the
+        // one clicked last.
+        outline.allowsMultipleSelection = true
         outline.allowsEmptySelection = true
+        outline.onMoveToTrash = { [weak coordinator = context.coordinator] in coordinator?.trashSelection() }
         outline.dataSource = context.coordinator
         outline.delegate = context.coordinator
         outline.target = context.coordinator
@@ -166,9 +169,10 @@ struct TreeOutline: NSViewRepresentable {
         // MARK: Selection
 
         /// Selects a row only if it is already showing (a folder the user collapsed stays collapsed).
+        /// One of several selected rows stays as it is, with the others.
         private func selectIfShown(_ node: Node, in outline: NSOutlineView) {
             let row = outline.row(forItem: node)
-            guard row >= 0, outline.selectedRow != row else { return }
+            guard row >= 0, !outline.selectedRowIndexes.contains(row) else { return }
             applyingSelection = true
             defer { applyingSelection = false }
             outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
@@ -189,7 +193,7 @@ struct TreeOutline: NSViewRepresentable {
             guard let target else { return }
             let row = outline.row(forItem: target)
             guard row >= 0 else { return }
-            if outline.selectedRow != row {
+            if outline.selectedRowIndexes != IndexSet(integer: row) {
                 outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             }
             outline.scrollRowToVisible(row)
@@ -259,7 +263,9 @@ struct TreeOutline: NSViewRepresentable {
             menu.addItem(withTitle: "Expand All Below", action: #selector(expandAll(_:)), keyEquivalent: "").target = self
             menu.addItem(withTitle: "Collapse All Below", action: #selector(collapseAll(_:)), keyEquivalent: "").target = self
             menu.addItem(.separator())
-            menu.addItem(withTitle: "Move to Trash…", action: #selector(moveToTrash(_:)), keyEquivalent: "").target = self
+            let trash = menu.addItem(withTitle: "Move to Trash…", action: #selector(moveToTrash(_:)), keyEquivalent: "\u{8}")
+            trash.keyEquivalentModifierMask = .command
+            trash.target = self
             return menu
         }
 
@@ -268,11 +274,33 @@ struct TreeOutline: NSViewRepresentable {
             return outline.item(atRow: outline.clickedRow) as? Node
         }
 
+        /// What Reveal, Copy Path and Move to Trash act on: every selected row when the one clicked
+        /// is among them, as in Finder; otherwise the one clicked.
+        private var clickedNodes: [Node] {
+            guard let outline, outline.clickedRow >= 0 else { return [] }
+            let selected = outline.selectedRowIndexes
+            let rows = selected.contains(outline.clickedRow) ? selected : IndexSet(integer: outline.clickedRow)
+            return rows.compactMap { outline.item(atRow: $0) as? Node }
+        }
+
+        private func canTrash(_ node: Node) -> Bool {
+            node.kind == .directory && !node.isRoot && !node.otherVolume && !node.pending
+        }
+
         func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
             guard let node = clickedNode else { return false }
+            let nodes = clickedNodes
             switch menuItem.action {
             case #selector(moveToTrash(_:)):
-                return node.kind == .directory && !node.isRoot && !node.otherVolume && !node.pending && !model.isReadingTree
+                let folders = nodes.filter(canTrash)
+                menuItem.title = folders.count > 1 ? "Move \(SizeFormat.count(folders.count, "Folder")) to Trash…" : "Move to Trash…"
+                return !folders.isEmpty && !model.isReadingTree
+            case #selector(revealInFinder(_:)):
+                menuItem.title = nodes.count > 1 ? "Reveal \(SizeFormat.count(nodes.count, "Item")) in Finder" : "Reveal in Finder"
+                return true
+            case #selector(copyPath(_:)):
+                menuItem.title = nodes.count > 1 ? "Copy Paths" : "Copy Path"
+                return true
             case #selector(expandAll(_:)), #selector(collapseAll(_:)):
                 return node.kind == .directory && !node.children.isEmpty
             default:
@@ -281,7 +309,8 @@ struct TreeOutline: NSViewRepresentable {
         }
 
         @objc func revealInFinder(_ sender: Any?) {
-            if let node = clickedNode { FileActions.reveal(node.path) }
+            let nodes = clickedNodes
+            if !nodes.isEmpty { FileActions.reveal(nodes.map(\.path)) }
         }
 
         @objc func openItem(_ sender: Any?) {
@@ -289,7 +318,8 @@ struct TreeOutline: NSViewRepresentable {
         }
 
         @objc func copyPath(_ sender: Any?) {
-            if let node = clickedNode { FileActions.copyPath(node.path) }
+            let nodes = clickedNodes
+            if !nodes.isEmpty { FileActions.copyText(nodes.map { PathDisplay.friendly($0.path) }.joined(separator: "\n")) }
         }
 
         /// Expands everything below a folder. A huge branch (a whole disk can hold hundreds of
@@ -317,12 +347,36 @@ struct TreeOutline: NSViewRepresentable {
         }
 
         @objc func moveToTrash(_ sender: Any?) {
-            guard let node = clickedNode, node.kind == .directory, !node.isRoot else {
+            trash(clickedNodes)
+        }
+
+        /// ⌘⌫: the selected folders go to the Trash (asking first).
+        func trashSelection() {
+            guard let outline else { return }
+            trash(outline.selectedRowIndexes.compactMap { outline.item(atRow: $0) as? Node })
+        }
+
+        private func trash(_ nodes: [Node]) {
+            let folders = nodes.filter(canTrash)
+            guard !folders.isEmpty else {
                 NSSound.beep()
                 return
             }
-            model.trash(node: node)
+            model.trash(folders.map(AppModel.TrashItem.folder))
         }
+    }
+}
+
+/// The tree's outline view: ⌘⌫ moves the selected folders to the Trash, as in Finder.
+final class TreeOutlineView: NSOutlineView {
+    var onMoveToTrash: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        if KeyPress.isMoveToTrash(event), let onMoveToTrash {
+            onMoveToTrash()
+            return
+        }
+        super.keyDown(with: event)
     }
 }
 
@@ -335,6 +389,8 @@ final class TreeCellView: NSTableCellView {
     private let sizeLabel = NSTextField(labelWithString: "")
     private var fraction: CGFloat = 0
     private var showsBar = true
+    /// The folder shown, so an app's icon that arrives later goes to the right row.
+    private weak var node: Node?
 
     private static let folderIcon = NSWorkspace.shared.icon(for: .folder)
     private static let filesIcon = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Files")
@@ -369,6 +425,7 @@ final class TreeCellView: NSTableCellView {
     }
 
     func configure(node: Node, root: Node, settings: DisplaySettings) {
+        self.node = node
         nameLabel.stringValue = node.unreadable ? node.name + "  (no access)" : node.name
         sizeLabel.stringValue = node.otherVolume ? "other disk"
             : node.cloudOnly ? "in the cloud"
@@ -398,7 +455,12 @@ final class TreeCellView: NSTableCellView {
         case node.unreadable: icon.image = Self.lockIcon
         case node.otherVolume: icon.image = Self.driveIcon
         case node.cloudOnly: icon.image = Self.cloudIcon
-        case node.name.hasSuffix(".app"): icon.image = IconCache.icon(name: node.name, path: node.path, isFolder: true)
+        case node.name.hasSuffix(".app"):
+            icon.image = IconCache.icon(name: node.name, path: node.path, isFolder: true) { [weak self, weak node] appIcon in
+                // Still showing that app (rows are reused for other folders).
+                guard let self, let node, self.node === node else { return }
+                self.icon.image = appIcon
+            }
         default: icon.image = Self.folderIcon
         }
 
