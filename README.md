@@ -114,6 +114,8 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
   to be clicked). **Edit ▸ Undo (⌘Z)** puts what went to the Trash back where it was, and DiskLens reads it again.
   A drive in `/Volumes` keeps its own Trash on the drive, so what goes there still takes the drive's space until
   the Trash is emptied: for something on a drive, the question says so and offers Delete Immediately instead.
+  When the scan holds the Trash (a whole drive, or your home folder), what goes there moves into it in the scan,
+  as on the disk: totals stay the same, and the Trash in Suggestions grows, ready to empty.
   DiskLens refuses system folders, your home folder and the folders macOS keeps in it (Documents, Library and the
   rest), the folders holding all of iCloud Drive or a cloud storage account, and anything macOS won't let go (locked,
   or with a "deny delete" rule like `~/Library/Caches`), saying why before it asks. For something in iCloud Drive,
@@ -211,7 +213,8 @@ It first checks that the code compiles cleanly in the Swift 6 language mode, the
 temporary folder (hard links, symbolic links, a sparse file, unreadable folders, an old file), scans it, and checks
 the results, including against `du`. It also checks which folders DiskLens refuses to move to the Trash (with a
 lock and a "deny delete" rule on folders of its own), what the questions before moving or deleting say, that a
-scan matches a new one after things are put back from the Trash or only partly deleted, and, on small exFAT disk
+scan matches a new one after things go into a Trash it holds, are put back from the Trash or are only partly
+deleted, and, on small exFAT disk
 images it makes with `hdiutil` (skipped where `hdiutil` can't make one), scanning, the drive's own Trash, Undo and
 deleting at once. To compare real folders with `du` too, name them:
 `bash test.sh /Applications`. It needs only the Command Line Tools.
@@ -250,11 +253,15 @@ A few rules keep DiskLens stable; please keep to them:
 - **Moving several things to the Trash** (or deleting them) updates the scan in a set order (links counted
   elsewhere, then folders, then files), so a file with hard links in several of them stays counted once
   (`AppModel.remove`).
-- **Undo puts things back the way a scan finds them**: files go back into their folder at once, counted as a scan
-  counts them; folders come back as placeholders read again in the background (`ScanResult.addFolder`,
-  `ScanEngine.readAgain`), as folders in the cloud are. A file whose last link in the scan goes is forgotten by the
-  hard-link registry, so it counts again when it comes back. Undo stays in the Edit menu across rescans, as in
-  Finder: what's in the Trash can still go back.
+- **What goes to the Trash stays in a scan that holds the Trash**: the folder moves within the tree, with
+  everything in it, into the Trash folder, and back on Undo; its files keep counting as they did, hard links
+  included (`ScanResult.arrival`, `moveFolder`, `moveFile`). A Trash folder the scan doesn't have yet (a drive's
+  first) is read in.
+- **Undo puts things back the way a scan finds them**: what the scan doesn't have in its Trash comes back as a scan
+  would find it: files go back into their folder at once, counted as a scan counts them; folders come back as
+  placeholders read again in the background (`ScanResult.addFolder`, `ScanEngine.readAgain`), as folders in the
+  cloud are. A file whose last link in the scan goes is forgotten by the hard-link registry, so it counts again when
+  it comes back. Undo stays in the Edit menu across rescans, as in Finder: what's in the Trash can still go back.
 - **One version number**: the version and build number are set in the Xcode project (`MARKETING_VERSION`,
   `CURRENT_PROJECT_VERSION`; in Xcode, the DiskLens target ▸ General ▸ Identity). `build.sh` reads them from there.
 - **Big folders stay responsive**: Details and the folder tree are AppKit tables, which only make the rows on

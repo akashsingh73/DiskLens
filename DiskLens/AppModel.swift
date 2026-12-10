@@ -739,11 +739,28 @@ final class AppModel: ObservableObject {
     }
 
     /// How moving or deleting one item went: why not, if it didn't; where it is in the Trash; and
-    /// for a folder that couldn't be deleted in full, what's left of it.
+    /// for a folder that couldn't be deleted in full, what's left of it. `onTheWay`: the folders
+    /// between the top of the scan and the item in the Trash (see `foldersOnTheWay`).
     private struct Outcome: Sendable {
         var error: (any Error)?
         var trashed: String?
         var left: FileFacts?
+        var onTheWay: [String: FileFacts] = [:]
+    }
+
+    /// The folders between the top of a scan of `scanRoot` and `path`, where something went in
+    /// the Trash, by their paths in the scan: a Trash folder the scan doesn't have yet is read
+    /// with them (see `ScanResult.arrival`). Reads the disk.
+    nonisolated private static func foldersOnTheWay(to path: String, scanRoot: String) -> [String: FileFacts] {
+        guard let inScan = ScanResult.path(path, inScanOf: scanRoot) else { return [:] }
+        var facts: [String: FileFacts] = [:]
+        var folder = (inScan as NSString).deletingLastPathComponent
+        while folder.count > scanRoot.count {
+            var st = stat()
+            if lstat(folder, &st) == 0 { facts[folder] = FileFacts(st) }
+            folder = (folder as NSString).deletingLastPathComponent
+        }
+        return facts
     }
 
     /// Asking about, moving, deleting or putting back things: a second request waits (beeps) meanwhile.
@@ -924,11 +941,14 @@ final class AppModel: ObservableObject {
             busyText = deleteNow ? "Deleting \(what)…" : "Moving \(what) to the Trash…"
             let counted = await Self.counted(counting, progress: reading, folders: movable.count)
             let movePaths = movable.map(\.item.path)
+            let scanRoot = scan.rootPath
             let outcomes: [Outcome] = await DiskThreads.value {
                 movePaths.map { path in
                     guard deleteNow else {
                         switch FileActions.moveToTrash(path) {
-                        case .success(let trashed): return Outcome(trashed: trashed)
+                        case .success(let trashed):
+                            return Outcome(trashed: trashed,
+                                           onTheWay: trashed.map { Self.foldersOnTheWay(to: $0, scanRoot: scanRoot) } ?? [:])
                         case .failure(let error): return Outcome(error: error)
                         }
                     }
@@ -950,9 +970,20 @@ final class AppModel: ObservableObject {
             var kept: [(file: LinkedFile, folder: Node)] = []
             var trashed: [TrashedItem] = []
             var partlyGone: [(parent: Node, path: String, facts: FileFacts)] = []
+            // Folders of a Trash the scan doesn't have yet (a drive's first Trash, say): read below.
+            var trashFolders: [(parent: Node, path: String, facts: FileFacts)] = []
+            func readTrashFolder(_ arrival: ScanResult.Arrival, _ outcome: Outcome) {
+                guard case .below(let parent, let path) = arrival, let facts = outcome.onTheWay[path],
+                      !trashFolders.contains(where: { $0.path == path }) else { return }
+                trashFolders.append((parent, path, facts))
+            }
             for (index, entry) in movable.enumerated() {
                 let outcome = outcomes[index]
                 let done = deleteNow ? "Deleted" : "Moved to Trash:"
+                // What went to the Trash is still on the disk: a scan that holds that Trash keeps it,
+                // there (see `ScanResult.arrival`).
+                let arrival = outcome.trashed.map { scan.arrival(at: $0) } ?? .outside
+                let place = outcome.trashed.flatMap { scan.pathInScan($0) }
                 switch entry.item {
                 case .folder(let node):
                     // A folder that couldn't be deleted in full is taken out and read again (below).
@@ -962,25 +993,39 @@ final class AppModel: ObservableObject {
                     }
                     guard let parent = node.parent, belongsToCurrentScan(node) else { continue }
                     leave(node)
+                    if let trashedPath = outcome.trashed {
+                        trashed.append(TrashedItem(original: entry.item.path, trashed: trashedPath, isFolder: true))
+                    }
+                    if case .into(let trash) = arrival, let place, trash !== node, !trash.isInside(node),
+                       !trash.children.contains(where: { $0 !== node && $0.name == (place as NSString).lastPathComponent }) {
+                        scan.moveFolder(node, from: entry.item.path, to: place, into: trash)
+                        continue
+                    }
                     kept += scan.removeFolder(node, path: entry.item.path, files: counted[index])
                     if let left = outcome.left { partlyGone.append((parent, entry.item.path, left)) }
-                    if let place = outcome.trashed {
-                        trashed.append(TrashedItem(original: entry.item.path, trashed: place, isFolder: true))
-                    }
+                    readTrashFolder(arrival, outcome)
                 case .file(let path, let size, let allocated, let modified, let uncountedLink):
                     guard outcome.error == nil else { continue }
                     Log.files.info("\(done, privacy: .public) file \(path, privacy: .public)")
+                    if let trashedPath = outcome.trashed {
+                        trashed.append(TrashedItem(original: path, trashed: trashedPath, isFolder: false))
+                    }
                     let folder = scan.root.descendant(atPath: (path as NSString).deletingLastPathComponent)
+                    if case .into(let trash) = arrival, let place, let folder {
+                        scan.moveFile(from: path, in: folder, to: place, into: trash, size: size, allocated: allocated,
+                                      modified: modified, uncountedLink: uncountedLink)
+                        filesGone(from: folder)
+                        continue
+                    }
                     trashedFile(path, scan: scan, folder: folder, size: size, allocated: allocated, modified: modified,
                                 uncountedLink: uncountedLink, link: entry.check.link)
-                    if let place = outcome.trashed {
-                        trashed.append(TrashedItem(original: path, trashed: place, isFolder: false))
-                    }
+                    readTrashFolder(arrival, outcome)
                 }
             }
             showInTopFiles(kept.filter { topFiles.contains($0.file.path) }, of: scan)
             if !trashed.isEmpty { registerUndo(trashed) }
-            if !partlyGone.isEmpty { readBack(folders: partlyGone, files: [], into: scan) }
+            let toRead = partlyGone + trashFolders.filter { belongsToCurrentScan($0.parent) }
+            if !toRead.isEmpty { readBack(folders: toRead, files: [], into: scan) }
             refreshChanges()
             refreshVolumes()
             version += 1
@@ -998,8 +1043,9 @@ final class AppModel: ObservableObject {
         undoManager.setActionName("Move to Trash")
     }
 
-    /// Undo for a move to the Trash: moves the items back where they were, and puts them back into
-    /// the scan (folders are read again, as when they were first found).
+    /// Undo for a move to the Trash: moves the items back where they were, and back in the scan.
+    /// What the scan has in its Trash moves back with everything in it; anything else is read
+    /// again (folders as when they were first found).
     private func putBack(_ items: [TrashedItem]) {
         guard !isReadingTree, !trashBusy else {
             // Not now: kept to try again. Registered once this undo is over, so it stays an undo
@@ -1010,38 +1056,91 @@ final class AppModel: ObservableObject {
         }
         let names = items.map { ($0.original as NSString).lastPathComponent }
         busyText = items.count == 1 ? "Putting “\(names[0])” back…" : "Putting \(SizeFormat.count(items.count, "item")) back…"
+        // The folders as the scan has them in its Trash, if it holds that. One whose own folder the
+        // scan doesn't have leaves the scan, its files counted for that (see `ScanResult.removeFolder`):
+        // listed now, counted once they're back.
+        let scan = result
+        let copies = items.map { $0.isFolder ? scan?.readFolder(at: $0.trashed) : nil }
+        /// Where a folder the scan has in its Trash (`copy`) goes back to in the scan: its own folder,
+        /// if the scan has that, with nothing of its name in it.
+        func placeBack(of item: TrashedItem, copy: Node, in scan: ScanResult) -> Node? {
+            guard let home = scan.readFolder(at: (item.original as NSString).deletingLastPathComponent),
+                  home !== copy, !home.isInside(copy),
+                  !home.children.contains(where: { $0.name == (item.original as NSString).lastPathComponent })
+            else { return nil }
+            return home
+        }
+        let tallies: [[TallyFolder]] = zip(items, copies).map { item, copy in
+            guard let copy, let scan, placeBack(of: item, copy: copy, in: scan) == nil else { return [] }
+            return FileTally.folders(in: copy, path: item.original)
+        }
+        let now = scan?.scanTime ?? 0
         Task { @MainActor in
             let moves = items.map { (trashed: $0.trashed, original: $0.original) }
-            let outcomes: [Outcome] = await DiskThreads.value {
-                moves.map { move in
-                    if let error = FileActions.putBack(move.trashed, to: move.original) { return Outcome(error: error) }
+            let outcomes: [(outcome: Outcome, files: CountedFiles)] = await DiskThreads.value {
+                zip(moves, tallies).map { move, folders in
+                    if let error = FileActions.putBack(move.trashed, to: move.original) {
+                        return (outcome: Outcome(error: error), files: CountedFiles())
+                    }
                     var st = stat()
-                    return Outcome(left: lstat(move.original, &st) == 0 ? FileFacts(st) : nil)
+                    let facts = lstat(move.original, &st) == 0 ? FileFacts(st) : nil
+                    let files = folders.isEmpty ? CountedFiles()
+                        : CountedFiles.read(folders, now: now, progress: ScanProgress())
+                    return (outcome: Outcome(left: facts), files: files)
                 }
             }
             busyText = nil
             var failed: [(name: String, error: any Error)] = []
             var folders: [(parent: Node, path: String, facts: FileFacts)] = []
             var files: [(folder: Node, path: String, facts: FileFacts)] = []
+            var changed = false
             for (index, item) in items.enumerated() {
-                let outcome = outcomes[index]
+                let (outcome, counted) = outcomes[index]
                 if let error = outcome.error {
                     failed.append((names[index], error))
                     continue
                 }
                 Log.files.info("Put back from Trash: \(item.original, privacy: .public)")
-                // Into the scan on screen, if it holds the folder the item is back in.
-                guard let scan = result, let facts = outcome.left,
-                      let parent = scan.root.descendant(atPath: (item.original as NSString).deletingLastPathComponent),
-                      parent.kind == .directory, !parent.pending else { continue }
+                // Into the scan on screen, if it holds the folder the item is back in; out of its
+                // Trash, if it holds that.
+                guard let scan, result === scan, let facts = outcome.left else { continue }
+                let home = scan.readFolder(at: (item.original as NSString).deletingLastPathComponent)
+                let original = scan.pathInScan(item.original) ?? item.original
                 if item.isFolder {
-                    guard !parent.children.contains(where: { $0.name == names[index] }) else { continue }
-                    folders.append((parent, item.original, facts))
-                } else {
-                    files.append((parent, item.original, facts))
+                    if let copy = copies[index], copy.isInside(scan.root) {
+                        if let home = placeBack(of: item, copy: copy, in: scan) {
+                            scan.moveFolder(copy, from: copy.path, to: original, into: home)
+                        } else {
+                            leave(copy)
+                            scan.removeFolder(copy, path: copy.path, files: counted)
+                        }
+                        changed = true
+                    } else if let home, !home.children.contains(where: { $0.name == names[index] }) {
+                        folders.append((home, item.original, facts))
+                    }
+                } else if let trash = scan.readFolder(at: (item.trashed as NSString).deletingLastPathComponent),
+                          let trashed = scan.pathInScan(item.trashed) {
+                    let uncounted = scan.uncountedLink(facts, in: trash)
+                    if let home {
+                        scan.moveFile(from: trashed, in: trash, to: original, into: home, size: facts.size,
+                                      allocated: facts.allocated, modified: facts.modified, uncountedLink: uncounted)
+                        filesGone(from: trash)
+                    } else {
+                        trashedFile(trashed, scan: scan, folder: trash, size: facts.size, allocated: facts.allocated,
+                                    modified: facts.modified, uncountedLink: uncounted,
+                                    link: uncounted == nil && facts.links > 1 ? facts.key : nil)
+                    }
+                    changed = true
+                } else if let home {
+                    files.append((home, item.original, facts))
                 }
             }
-            if let scan = result, !folders.isEmpty || !files.isEmpty { readBack(folders: folders, files: files, into: scan) }
+            if let scan = result, !folders.isEmpty || !files.isEmpty {
+                readBack(folders: folders, files: files, into: scan)
+            } else if changed {
+                refreshChanges()
+                version += 1
+            }
             refreshVolumes()
             FileActions.explainFailures(failed, doing: "put back")
         }
@@ -1152,18 +1251,22 @@ final class AppModel: ObservableObject {
         let wasTopFile = scan.topFiles.contains { $0.path == path }
         let holder = scan.removeFile(path, in: folder, size: size, allocated: allocated, modified: modified,
                                      uncountedLink: uncountedLink, link: link)
-        if folder.ownFileCount == 0 {
-            // The folder's "[Files]" entry is gone: don't leave anything pointing at it.
-            if let current = selection, current.kind == .files, current.parent === folder {
-                selection = folder
-            }
-            backStack.removeAll { $0.kind == .files && $0.parent === folder }
-            forwardStack.removeAll { $0.kind == .files && $0.parent === folder }
-        }
+        filesGone(from: folder)
         if wasTopFile, let holder, let link {
             let file = LinkedFile(path: path, key: link, size: size, allocated: allocated, modified: modified)
             showInTopFiles([(file, holder)], of: scan)
         }
+    }
+
+    /// A file left `folder`: once it has none left, its "[Files]" entry is gone, and nothing may
+    /// point at that any more.
+    private func filesGone(from folder: Node) {
+        guard folder.ownFileCount == 0 else { return }
+        if let current = selection, current.kind == .files, current.parent === folder {
+            selection = folder
+        }
+        backStack.removeAll { $0.kind == .files && $0.parent === folder }
+        forwardStack.removeAll { $0.kind == .files && $0.parent === folder }
     }
 
     /// Largest files moved to the Trash whose space is still taken through another hard link, now

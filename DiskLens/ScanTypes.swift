@@ -376,6 +376,105 @@ final class ScanResult: @unchecked Sendable {
         return kept
     }
 
+    // MARK: - Moving within the scan (into its Trash, and back)
+
+    /// `path` as this scan has it: itself, or with or without the startup disk's data volume in
+    /// front ("/Users/…" in a scan of "/System/Volumes/Data", and the other way round). nil
+    /// outside the scan.
+    func pathInScan(_ path: String) -> String? {
+        Self.path(path, inScanOf: rootPath)
+    }
+
+    /// `pathInScan` for a scan of `rootPath`. Any thread.
+    static func path(_ path: String, inScanOf rootPath: String) -> String? {
+        let dataVolume = "/System/Volumes/Data"
+        let other = path.hasPrefix(dataVolume + "/") ? String(path.dropFirst(dataVolume.count)) : dataVolume + path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        return [path, other].first { $0 == rootPath || $0.hasPrefix(prefix) }
+    }
+
+    /// The folder at `path` (as the system names it, see `pathInScan`), if the scan has read it.
+    /// Main thread.
+    func readFolder(at path: String) -> Node? {
+        guard let inScan = pathInScan(path), let node = root.descendant(atPath: inScan), node.kind == .directory,
+              !node.pending, !node.cloudOnly, !node.otherVolume else { return nil }
+        return node
+    }
+
+    /// Where something that moved to a path comes into the scan (see `arrival(at:)`).
+    enum Arrival {
+        /// Into this folder, which the scan has read.
+        case into(Node)
+        /// A folder on the way isn't in the scan (the move made it: a drive's first Trash, say):
+        /// the folder at `path`, new in `parent`, is to be read.
+        case below(parent: Node, path: String)
+        /// Not at all: outside the scan, or into a folder the scan doesn't read (yet).
+        case outside
+    }
+
+    /// Where something that moved to `path` (as the system names it: where the Trash put it)
+    /// comes into the scan. A scan that holds the Trash keeps what goes there: it's still on the
+    /// disk. Main thread.
+    func arrival(at path: String) -> Arrival {
+        guard let inScan = pathInScan(path), inScan != rootPath else { return .outside }
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        var folder = root
+        var folderPath = rootPath
+        for name in inScan.dropFirst(prefix.count).split(separator: "/").dropLast() {
+            guard !folder.pending, !folder.cloudOnly, !folder.otherVolume else { return .outside }
+            folderPath = (folderPath as NSString).appendingPathComponent(String(name))
+            guard let next = folder.children.first(where: { $0.name == name }) else {
+                return .below(parent: folder, path: folderPath)
+            }
+            folder = next
+        }
+        guard !folder.pending, !folder.cloudOnly, !folder.otherVolume else { return .outside }
+        return .into(folder)
+    }
+
+    /// A folder that moved within the scan, into its Trash or back (`oldPath`, `newPath`: where
+    /// it was and is, as the scan names them): it goes into `destination` with everything in it,
+    /// under its new name. File Types, Ages and hard links don't change: its files are all still
+    /// on the disk. Main thread.
+    func moveFolder(_ node: Node, from oldPath: String, to newPath: String, into destination: Node) {
+        guard let parent = node.parent else { return }
+        parent.removeChild(node)
+        node.name = (newPath as NSString).lastPathComponent
+        destination.addChild(node)
+        let oldPrefix = oldPath + "/"
+        let newPrefix = newPath + "/"
+        topFiles = topFiles.map { file in
+            guard file.path.hasPrefix(oldPrefix) else { return file }
+            return TopFile(path: newPrefix + file.path.dropFirst(oldPrefix.count), size: file.size,
+                           allocated: file.allocated, modified: file.modified)
+        }
+    }
+
+    /// A file that moved within the scan, into its Trash or back, from `folder` into
+    /// `destination`. It counts as it did: `uncountedLink` is set for a hard link the scan didn't
+    /// count (see `uncountedLink(_:in:)`). Main thread.
+    func moveFile(from oldPath: String, in folder: Node, to newPath: String, into destination: Node,
+                  size: Int64, allocated: Int64, modified: Int64, uncountedLink: FileKey?) {
+        if let key = uncountedLink {
+            folder.forgetUncountedLink(key)
+            destination.noteUncountedLink(key)
+            return
+        }
+        guard folder.ownFileCount > 0 else { return }
+        folder.removeOwnFile(size: size, allocated: allocated)
+        destination.addOwnFile(size: size, allocated: allocated, modified: modified)
+        if let index = topFiles.firstIndex(where: { $0.path == oldPath }) {
+            let file = topFiles[index]
+            topFiles[index] = TopFile(path: newPath, size: file.size, allocated: file.allocated, modified: file.modified)
+        }
+    }
+
+    /// The file's key if it's a hard link the scan left uncounted in `folder`, by its facts; nil
+    /// for a file it counted.
+    func uncountedLink(_ facts: FileFacts, in folder: Node) -> FileKey? {
+        facts.links > 1 && (folder.uncountedLinks?[facts.key] ?? 0) > 0 ? facts.key : nil
+    }
+
     // MARK: - Things coming back (Undo, or a folder only partly deleted)
 
     /// Puts a folder back into `parent` as a placeholder, to be read with `ScanEngine.readAgain`

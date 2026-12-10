@@ -9,6 +9,7 @@ extension DiskLensTests {
         keyTests(c)
         driveTrashTests(c)
         readBackTests(c)
+        trashInsideTests(c)
         partialDeleteTests(c)
         driveRemovalTests(c)
     }
@@ -169,6 +170,14 @@ extension DiskLensTests {
         }
     }
 
+    /// A finished scan of `path`.
+    @MainActor
+    private static func scanned(_ path: String) -> ScanResult? {
+        guard case .finished(let result) = ScanEngine.scan(path: path, displayName: "Removal", topCount: 20,
+                                                           progress: ScanProgress()) else { return nil }
+        return result
+    }
+
     /// Counts a folder's files for File Types and Ages, as the Trash flow does before anything goes.
     @MainActor
     private static func count(_ node: Node, in result: ScanResult) -> CountedFiles {
@@ -276,6 +285,157 @@ extension DiskLensTests {
                  "what came back is in Top Files again")
     }
 
+    /// A scan that holds the Trash (a whole drive, or the home folder) keeps what goes there, as the
+    /// disk does: it moves into the Trash folder in the scan, counted as before, and back out on
+    /// Undo. A Trash folder the scan doesn't have yet is read in.
+    @MainActor
+    private static func trashInsideTests(_ c: Checks) {
+        c.section("The Trash inside the scan")
+        guard let place = Playground() else {
+            c.fail("couldn't make the test folder")
+            return
+        }
+        defer { place.remove() }
+        let root = place.root
+        place.write(".Trash/old.bin", 50_000)
+        place.write("back/deep/a.bin", 300_000)
+        place.write("back/b.txt", 4_000)
+        link(root + "/back/b.txt", root + "/back/deep/b-link.txt")         // both links in the folder
+        place.write("other/shared.bin", 150_000)
+        link(root + "/other/shared.bin", root + "/back/shared-link.bin")   // one link outside it
+        place.write("files/solo.bin", 120_000)
+        place.write("files/pair.bin", 60_000)
+        link(root + "/files/pair.bin", root + "/other/pair-link.bin")
+        place.write("files/kept.txt", 2_000)
+
+        guard let result = place.scan(), let back = result.root.descendant(atPath: root + "/back"),
+              let files = result.root.descendant(atPath: root + "/files"),
+              let trash = result.readFolder(at: root + "/.Trash") else {
+            c.fail("the test folder scan didn't finish")
+            return
+        }
+        let total = result.root.allocated
+        let trashBefore = trash.allocated
+        var arriving = back.allocated
+
+        // Into the Trash: a folder, and two files, one renamed there (as the Trash does when the
+        // name is taken).
+        let moves = [("back", "back", true), ("files/solo.bin", "solo.bin", false), ("files/pair.bin", "pair 2.bin", false)]
+        for (from, to, isFolder) in moves {
+            let old = root + "/" + from
+            let new = root + "/.Trash/" + to
+            guard let facts = place.facts(old), case .into(let into) = result.arrival(at: new), into === trash else {
+                c.fail("“\(to)” has no place in the scan's Trash")
+                return
+            }
+            rename(old, new)
+            if isFolder {
+                result.moveFolder(back, from: old, to: new, into: trash)
+            } else {
+                let uncounted = result.uncountedLink(facts, in: files)
+                if uncounted == nil { arriving += facts.allocated }
+                result.moveFile(from: old, in: files, to: new, into: trash, size: facts.size, allocated: facts.allocated,
+                                modified: facts.modified, uncountedLink: uncounted)
+            }
+        }
+        guard let inTrash = place.scan() else {
+            c.fail("couldn't scan again")
+            return
+        }
+        matches(result, inTrash, c, "in the Trash")
+        c.equal(result.root.allocated, total, "nothing is freed while it's in the Trash")
+        c.equal(trash.allocated, trashBefore + arriving, "the Trash holds what went there")
+        c.expect(result.root.descendant(atPath: root + "/.Trash/back/deep") != nil && back.name == "back",
+                 "the folder is in the Trash, with what's in it")
+        var top = Set(result.topFiles.map(\.path))
+        c.expect(top.contains(root + "/.Trash/back/deep/a.bin") && top.contains(root + "/.Trash/solo.bin")
+                 && !top.contains(root + "/back/deep/a.bin") && !top.contains(root + "/files/solo.bin"),
+                 "Top Files has them in the Trash")
+
+        // Undo: out of the Trash, back where they were.
+        for (from, to, isFolder) in moves {
+            let old = root + "/.Trash/" + to
+            let new = root + "/" + from
+            rename(old, new)
+            guard let facts = place.facts(new),
+                  let home = result.readFolder(at: (new as NSString).deletingLastPathComponent) else {
+                c.fail("“\(to)” has nowhere to go back to")
+                return
+            }
+            if isFolder {
+                guard let copy = result.readFolder(at: old) else {
+                    c.fail("the folder isn't in the scan's Trash")
+                    return
+                }
+                result.moveFolder(copy, from: copy.path, to: new, into: home)
+            } else {
+                result.moveFile(from: old, in: trash, to: new, into: home, size: facts.size, allocated: facts.allocated,
+                                modified: facts.modified, uncountedLink: result.uncountedLink(facts, in: trash))
+            }
+        }
+        guard let putBack = place.scan() else {
+            c.fail("couldn't scan again")
+            return
+        }
+        matches(result, putBack, c, "put back")
+        c.equal(trash.allocated, trashBefore, "the Trash is as it was")
+        top = Set(result.topFiles.map(\.path))
+        c.expect(top.contains(root + "/back/deep/a.bin") && top.contains(root + "/files/solo.bin"),
+                 "Top Files has them where they were")
+
+        // A Trash folder the scan doesn't have yet (a drive's first): what goes there leaves its
+        // place, and the new folder is read in.
+        guard let other = result.root.descendant(atPath: root + "/other") else {
+            c.fail("the test folder is missing a folder")
+            return
+        }
+        let counted = count(other, in: result)
+        let firstTrash = root + "/.Trashes/501"
+        try? FileManager.default.createDirectory(atPath: firstTrash, withIntermediateDirectories: true)
+        rename(root + "/other", firstTrash + "/other")
+        guard case .below(let parent, let newFolder) = result.arrival(at: firstTrash + "/other"),
+              parent === result.root, newFolder == root + "/.Trashes" else {
+            c.fail("a new Trash folder isn't read in")
+            return
+        }
+        result.removeFolder(other, path: root + "/other", files: counted)
+        guard readBack([newFolder], into: result, using: place), let inNewTrash = place.scan() else {
+            c.fail("couldn't read the new Trash folder")
+            return
+        }
+        matches(result, inNewTrash, c, "in a new Trash")
+        c.expect(result.readFolder(at: firstTrash + "/other") != nil, "the new Trash is read in full")
+        c.equal(result.piecesWaiting, 0, "nothing is left waiting")
+
+        // Undo to a place the scan doesn't have: out of the scan, its files counted where they are.
+        guard let copy = result.readFolder(at: firstTrash + "/other") else {
+            c.fail("the folder isn't in the new Trash")
+            return
+        }
+        rename(firstTrash + "/other", place.away + "/other")
+        let away = CountedFiles.read(FileTally.folders(in: copy, path: place.away + "/other"),
+                                     now: result.scanTime, progress: ScanProgress())
+        result.removeFolder(copy, path: copy.path, files: away)
+        guard let gone = place.scan() else {
+            c.fail("couldn't scan again")
+            return
+        }
+        matches(result, gone, c, "put back outside the scan")
+        if case .outside = result.arrival(at: place.away + "/other") {} else {
+            c.fail("a place outside the scan has a place in it")
+        }
+
+        // The startup disk is scanned as its data volume ("/System/Volumes/Data"), and the Trash
+        // may name it either way.
+        c.equal(ScanResult.path("/Users/a/.Trash/x", inScanOf: "/System/Volumes/Data"),
+                "/System/Volumes/Data/Users/a/.Trash/x", "a home Trash in a scan of the startup disk")
+        c.equal(ScanResult.path("/System/Volumes/Data/Users/a/.Trash/x", inScanOf: "/Users/a"), "/Users/a/.Trash/x",
+                "a data volume path in a scan of the home folder")
+        c.equal(ScanResult.path("/Users/ab/x", inScanOf: "/Users/a"), nil, "a folder with a longer name isn't inside")
+        c.equal(ScanResult.path("/Volumes/D/.Trashes/501/x", inScanOf: "/Volumes/D"), "/Volumes/D/.Trashes/501/x",
+                "a drive's Trash in a scan of the drive")
+    }
+
     /// A folder only partly deleted (something in it is locked): what's left is read again.
     @MainActor
     private static func partialDeleteTests(_ c: Checks) {
@@ -355,6 +515,7 @@ extension DiskLensTests {
         }
 
         let trash = root + "/.Trashes/\(getuid())"
+        let before = scanned(root)           // before the drive has a Trash folder
         var trashed: [String: String] = [:]
         for name in ["old.bin", "Folder"] {
             switch FileActions.moveToTrash(root + "/" + name) {
@@ -367,6 +528,24 @@ extension DiskLensTests {
                 c.fail("couldn't move “\(name)” to the Trash: \(error.localizedDescription)")
             }
             c.expect(!fm.fileExists(atPath: root + "/" + name), "“\(name)” isn't where it was")
+        }
+
+        // A scan of the drive keeps what goes to its Trash: a Trash folder it doesn't have is read
+        // in, and one it has takes it.
+        if let place = trashed["old.bin"], let before {
+            if case .below(let parent, let path) = before.arrival(at: place) {
+                c.expect(path.hasPrefix(root + "/.Trashes") && parent.path == (path as NSString).deletingLastPathComponent,
+                         "a scan of the drive reads in a Trash folder it doesn't have")
+            } else {
+                c.fail("a scan of the drive has no place for its first Trash")
+            }
+        }
+        if let place = trashed["Folder"], let after = scanned(root) {
+            if case .into(let folder) = after.arrival(at: place) {
+                c.equal(folder.path, trash, "a scan of the drive takes what goes to its Trash")
+            } else {
+                c.fail("a scan of the drive doesn't take what goes to its Trash")
+            }
         }
 
         if let place = trashed["old.bin"] {

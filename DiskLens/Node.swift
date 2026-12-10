@@ -274,6 +274,23 @@ final class Node: Identifiable, @unchecked Sendable {
         }
     }
 
+    /// Adds a folder that moved here from elsewhere in the scan (into its Trash, or back), with
+    /// everything in it, and adds it to every ancestor: what `removeChild` took away.
+    func addChild(_ child: Node) {
+        child.parent = self
+        children.append(child)
+        var current: Node? = self
+        while let node = current {
+            node.size += child.size
+            node.allocated += child.allocated
+            node.fileCount += child.fileCount
+            node.folderCount += child.folderCount + 1
+            node.unreadableCount += child.unreadableCount
+            if child.newest > node.newest { node.newest = child.newest }
+            current = node.parent
+        }
+    }
+
     /// Subtracts one file that sat directly in this folder (moved to the Trash).
     func removeOwnFile(size: Int64, allocated: Int64) {
         guard ownFileCount > 0 else { return }
