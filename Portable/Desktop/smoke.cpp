@@ -113,7 +113,33 @@ int main(int argc, char **argv) {
             CHECK(f.open(QIODevice::WriteOnly));
             int size = kb * 1000 / (i + 1);
             CHECK(f.write(QByteArray(size, 'x')) == size);
+            CHECK(f.flush());
+            const int days[] = {1, 15, 60, 120, 220, 405, 1040, 2100};
+            CHECK(f.setFileTime(QDateTime::currentDateTimeUtc().addDays(-days[i]),
+                                QFileDevice::FileModificationTime));
         }
+    }
+    // Exercise the incremental outline even on hosts where a full scan
+    // finishes too quickly to observe an intermediate paint.
+    {
+        Prefs prefs;
+        Outline live(prefs, nullptr);
+        auto input = [](int id, int parent, int files, int bytes) {
+            return QJsonObject{{"id", id},
+                               {"parent", parent},
+                               {"directAllocated", bytes},
+                               {"directFiles", files},
+                               {"directoryBytes", 4096},
+                               {"pending", files == 0}};
+        };
+        CHECK(live.applyBatch({input(0, -1, 0, 0), input(1, 0, 0, 0), input(2, 0, 1, 8000)}));
+        CHECK(live.nodes[0].folders == 2 && live.nodes[0].visible.first() == 2);
+        CHECK(live.applyBatch({input(1, 0, 2, 16000), input(3, 1, 1, 1000)}));
+        CHECK(live.nodes[0].visible.first() == 1 && live.nodes[0].allocated == 41384);
+        CHECK(live.nodes[0].files == 4 && live.nodes[0].folders == 3);
+        CHECK(live.applyBatch({input(3, 1, 1, 1000)}));
+        CHECK(live.nodes[0].allocated == 41384 && live.nodes[0].files == 4);
+        CHECK(!live.applyBatch({input(4, 5, 1, 50)}) && live.nodes.size() == 4);
     }
     QSettings().setValue("limit", 10);
     Window window;
@@ -156,6 +182,8 @@ int main(int argc, char **argv) {
     CHECK(tree->model()->rowCount(tree->model()->index(0, 0)) == 14);
     CHECK(waitFor([&] { return !window.findChild<QLabel *>("status")->text().startsWith("Reading"); }));
     CHECK(capture("details"));
+    table->setColumnWidth(1, 116);
+    table->sortByColumn(0, Qt::AscendingOrder);
     tabs->setCurrentIndex(Treemap);
     CHECK(waitFor([&] { return map->isVisible() && map->tileCount() > 26; }));
     CHECK(capture(""));
@@ -180,6 +208,10 @@ int main(int argc, char **argv) {
     CHECK(tree->currentIndex().data().toString() == "Workspace");
     buttonNamed("On Disk")->click();
     tabs->setCurrentIndex(Details);
+    CHECK(table->horizontalHeader()->sortIndicatorSection() == 0);
+    CHECK(table->horizontalHeader()->sortIndicatorOrder() == Qt::AscendingOrder);
+    CHECK(table->columnWidth(1) == 116);
+    table->sortByColumn(1, Qt::DescendingOrder);
     table->activated(locate("Projects"));
     CHECK(waitFor([&] { return contains("Design") && up->isEnabled(); }));
     table->activated(locate("Design"));
@@ -191,38 +223,122 @@ int main(int argc, char **argv) {
     up->click();
     up->click();
     CHECK(contains("Projects"));
-    search->setText("deSIgn");
-    CHECK(waitFor([&] { return contains("Design"); }));
-    search->setText("Résumé");
-    CHECK(waitFor([&] { return contains("Résumé.pdf"); }));
-    table->activated(locate("Résumé.pdf"));
+    auto *find = window.findChild<QPushButton *>("searchButton");
+    auto *hits = window.findChild<QListWidget *>("hits");
+    CHECK(find && hits);
+    find->click();
+    search->setText("sign DE");
+    CHECK(waitFor([&] { return hits->isVisible() && hits->count() && hits->item(0)->text() == "Design"; }));
+    CHECK(contains("Projects"));
+    search->setText("pdf ＲＥＳＵＭＥ");
+    CHECK(waitFor([&] { return hits->count() == 1 && hits->item(0)->text() == "Résumé.pdf"; }));
+    search->setText("pdf resume");
     CHECK(waitFor([&] {
-        return search->text().isEmpty() && contains("Résumé.pdf") && table->currentIndex().isValid();
+        return hits->count() == 1 && hits->item(0)->text() == "Résumé.pdf" &&
+               window.findChild<QLabel *>("searchStatus")->text().contains("Enter");
     }));
+    CHECK(capture("search"));
+    QKeyEvent choose(QEvent::KeyPress, Qt::Key_Return, {});
+    QApplication::sendEvent(search, &choose);
+    CHECK(waitFor(
+        [&] { return !search->isVisible() && contains("Résumé.pdf") && table->currentIndex().isValid(); }));
     tabs->setCurrentIndex(TopFiles);
     CHECK(table->model()->rowCount() == 10);
     CHECK(contains("cover.psd"));
+    CHECK(capture("topfiles"));
     tabs->setCurrentIndex(FileTypes);
     CHECK(contains(".pdf") && contains(".zip"));
     CHECK(capture("types"));
     tabs->setCurrentIndex(Ages);
-    CHECK(contains("Last 7 days") && table->model()->rowCount() == 8);
+    auto *review = window.findChild<QScrollArea *>("review");
+    CHECK(review && review->isVisible() && review->widget()->findChildren<QLabel *>("ageBand").size() == 8);
+    CHECK(review->widget()->findChildren<QProgressBar *>().size() == 8);
+    for (auto *band : review->widget()->findChildren<QProgressBar *>())
+        CHECK(band->value() > 0);
+    CHECK(capture("ages"));
     tabs->setCurrentIndex(Suggestions);
-    CHECK(contains(".cache"));
+    CHECK(review->isVisible() && review->widget()->findChild<QPushButton *>("showFolder"));
+    CHECK(capture("suggestions"));
     tabs->setCurrentIndex(History);
     CHECK(table->model()->rowCount() == 1);
     tabs->setCurrentIndex(Details);
     up->click();
     for (int i = 0; i < 255; ++i)
         CHECK(root.mkdir(QString("Empty %1").arg(i)));
+    // Empty folders occupy no directory blocks on some volumes.
+    {
+        QFile addition(root.filePath("Empty 254/added.bin"));
+        CHECK(addition.open(QIODevice::NewOnly | QIODevice::WriteOnly));
+        CHECK(addition.write(QByteArray(8192, 'x')) == 8192);
+    }
     action->click();
-    CHECK(waitFor([&] { return contains("Empty 254") && table->model()->rowCount() == 269; }));
+    CHECK(waitFor([&] {
+        return action->text() == "Rescan" && contains("Empty 254") && table->model()->rowCount() == 269;
+    }));
     tabs->setCurrentIndex(History);
     CHECK(contains("Empty 254"));
     CHECK(capture("history"));
     tabs->setCurrentIndex(Treemap);
     window.resize(900, 600);
     CHECK(capture("compact"));
+    // Drive the Space shortcut through actual selections. The sample PDFs
+    // in the map are size fixtures, so generate a real two-page document.
+    CHECK(root.mkpath("Previews"));
+    {
+        QPdfWriter output(root.filePath("Previews/report.pdf"));
+        QPainter p(&output);
+        p.drawText(100, 400, "First page");
+        CHECK(output.newPage());
+        p.drawText(100, 400, "Second page");
+    }
+    {
+        QFile file(root.filePath("Previews/info.txt"));
+        CHECK(file.open(QIODevice::WriteOnly) && file.write("Preview sample") == 14);
+        QImage picture(72, 72, QImage::Format_RGB32);
+        picture.fill(Qt::blue);
+        CHECK(picture.save(root.filePath("Previews/image.png")));
+    }
+    tabs->setCurrentIndex(Details);
+    window.scan(root.filePath("Previews"));
+    CHECK(waitFor(
+        [&] { return action->text() == "Rescan" && contains("report.pdf") && contains("info.txt"); }));
+    auto preview = [&](QString name, std::function<bool(QDialog *)> check) {
+        window.activateWindow();
+        table->setFocus();
+        table->setCurrentIndex(locate(name));
+        if (!waitFor([&] { return table->hasFocus() && table->currentIndex().data().toString() == name; }))
+            return false;
+        bool shown = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, &window, [&] {
+            if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+                shown = dialog->windowTitle() == name && check(dialog);
+                dialog->reject();
+            }
+        });
+        timer.start(20);
+        QKeyEvent press(QEvent::KeyPress, Qt::Key_Space, {});
+        QApplication::sendEvent(table, &press);
+        return shown;
+    };
+    CHECK(preview("info.txt", [](QDialog *d) {
+        auto *text = d->findChild<QPlainTextEdit *>();
+        return text && text->isReadOnly() && text->toPlainText() == "Preview sample";
+    }));
+    CHECK(preview("image.png", [](QDialog *d) {
+        for (auto *label : d->findChildren<QLabel *>())
+            if (label->pixmap(Qt::ReturnByValue).width() > 48) return true;
+        return false;
+    }));
+#ifdef DISKLENS_PDF
+    CHECK(preview("report.pdf", [](QDialog *d) {
+        auto *page = d->findChild<QSpinBox *>();
+        if (!page || page->maximum() != 2) return false;
+        page->setValue(2);
+        return page->value() == 2;
+    }));
+#endif
     QSettings().setValue("appearance", 2);
     QSettings().setValue("view", int(Treemap));
     Window dark;
@@ -239,6 +355,15 @@ int main(int argc, char **argv) {
         QApplication::processEvents();
         CHECK(dark.grab().save(image));
     }
+    CHECK(root.mkpath("Projects/Studio/New artwork"));
+    {
+        QFile addition(root.filePath("Projects/Studio/New artwork/final.bin"));
+        CHECK(addition.open(QIODevice::NewOnly | QIODevice::WriteOnly));
+        CHECK(addition.write(QByteArray(16384, 'x')) == 16384);
+    }
+    tabs->setCurrentIndex(History);
+    window.scan(root.filePath("Projects"));
+    CHECK(waitFor([&] { return action->text() == "Rescan" && contains("New artwork"); }));
     window.scan(root.filePath("missing"));
     CHECK(waitFor([&] { return !action->isEnabled() && !tree->isVisible(); }));
     return 0;

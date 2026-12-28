@@ -5,7 +5,7 @@
 #include <functional>
 #include <optional>
 
-enum View { Details, Treemap, Chart, FileTypes, TopFiles, Ages, History, Suggestions, Search };
+enum View { Details, Treemap, Chart, FileTypes, TopFiles, Ages, History, Suggestions };
 enum Measure { OnDisk, Size, Files, Percent };
 enum Glyph {
     DetailIcon,
@@ -34,6 +34,7 @@ enum Glyph {
     MoreIcon
 };
 QString countText(qint64 n);
+QString countNoun(qint64 n, QString noun);
 QString native(const QString &path);
 QString shortTime(qint64 timestamp);
 QColor swatch(int i);
@@ -42,6 +43,8 @@ QString fileGroup(const QString &extension);
 struct Prefs {
     int mode = OnDisk, unit = 0, decimals = 1, depth = 6, minTile = 6, limit = 100;
     int bold = 10, hideMB = 0, appearance = 0;
+    QColor barStart{"#7dbbff"}, barEnd{"#3478f6"};
+    bool readCloud = true;
     bool binary = false, bars = true, parentScale = false, hidden = true, loose = true;
     bool byName = false, cushion = true, byDepth = false, pie = true, dark = false;
     QColor accent() const { return dark ? QColor("#56a6ff") : QColor("#0676ee"); }
@@ -67,7 +70,9 @@ struct Branch {
     QString name, key;
     int parent = -1, files = 0, folders = 0, directFiles = 0, unreadable = 0;
     qint64 allocated = 0, size = 0, directAllocated = 0, directSize = 0, modified = 0;
-    bool hidden = false;
+    qint64 ownBytes = 0;
+    int ownErrors = 0;
+    bool hidden = false, pending = false, cloud = false;
     QList<int> children, visible;
 };
 
@@ -79,6 +84,7 @@ class Outline final : public QAbstractItemModel {
     QList<Branch> nodes;
     void replace(QList<Branch> branches);
     void refresh();
+    bool applyBatch(const QJsonArray &batch);
     static Branch decode(const QJsonObject &o);
     int parentId(int id) const { return id < -1 ? directory(id) : nodes[id].parent; }
     QString name(int id) const { return id < -1 ? "[Files]" : nodes[id].name; }
@@ -99,6 +105,7 @@ class Outline final : public QAbstractItemModel {
 
   private:
     void arrange();
+    void arrangeChildren(int id);
 };
 
 class TreeRow final : public QStyledItemDelegate {

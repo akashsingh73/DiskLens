@@ -3,6 +3,9 @@
 QString countText(qint64 n) {
     return QLocale().toString(n);
 }
+QString countNoun(qint64 n, QString noun) {
+    return countText(n) + " " + noun + (n == 1 ? "" : "s");
+}
 QString native(const QString &path) {
     return QDir::toNativeSeparators(path);
 }
@@ -221,6 +224,9 @@ void Prefs::read() {
     auto load = [&](QString name, int fallback, int min, int max) {
         return std::clamp(s.value(name, fallback).toInt(), min, max);
     };
+    barStart = s.value("barStart", QColor("#7dbbff")).value<QColor>();
+    barEnd = s.value("barEnd", QColor("#3478f6")).value<QColor>();
+    readCloud = s.value("readCloud", true).toBool();
     mode = load("mode", 0, 0, 3);
     unit = load("unit", 0, 0, 6);
     decimals = load("decimals", 1, 0, 3);
@@ -245,6 +251,9 @@ void Prefs::read() {
 
 void Prefs::write() const {
     QSettings s;
+    s.setValue("barStart", barStart);
+    s.setValue("barEnd", barEnd);
+    s.setValue("readCloud", readCloud);
     s.setValue("mode", mode);
     s.setValue("unit", unit);
     s.setValue("decimals", decimals);
@@ -269,6 +278,10 @@ QString Prefs::stylesheet() const {
         QWidget { color:@ink; font-size:13px; font-family:"Inter"; }
         QMainWindow, QDialog, QWidget#base, QAbstractItemView, QMenu { background:@base; }
         QLabel { background:transparent; }
+        QPushButton#searchButton {color:@muted; text-align:left; padding:4px 6px; border:1px solid @edge;}
+        QFrame#searchPanel {background:@base;border:1px solid @edge;border-radius:12px;}
+        QLineEdit#search {background:transparent;border:0px; font-size:15px;}
+        QListWidget#hits {border-top:1px solid @edge;border-bottom:1px solid @edge;}
         QFrame#toolbar {background:@bar; border-bottom:1px solid @edge;}
         QFrame#panel {background:@base; border:1px solid @edge; border-radius:11px;}
         QFrame#pathStrip {background:@base; border-bottom:1px solid @edge;}
@@ -277,13 +290,15 @@ QString Prefs::stylesheet() const {
         QFrame#segment QPushButton:checked {background:#087bfa;color:white;font-weight:600;}
         QFrame#segment QPushButton:hover:!checked {background:@edge;}
         QFrame#segment QPushButton:disabled {color:@muted;}
-        QFrame#scanIssue {background:@warning; border:1px solid @edge; border-radius:10px;}
+        QFrame#scanIssue {background:transparent; border-top:1px solid @edge;}
+        QLabel#caption, QLabel#searchStatus {color:@muted; font-size:11px;}
         QLabel#title {font-size:24px; font-weight:700;}
-        QLabel#size {font-size:28px; font-weight:700;}
+        QLabel#size {font-size:26px; font-weight:600;}
         QLabel#heading {font-weight:600;}
         QLabel#muted, QLabel#status {color:@muted; font-size:12px;}
         QLabel#status {border-top:1px solid @edge; padding:5px 10px;}
-        QLabel#chip {font-size:11px; color:@muted; background:@chip; border-radius:8px; padding:3px 8px;}
+        QFrame#chip {background:@chip; border-radius:9px;}
+        QLabel#chip {font-size:11px; color:@muted; background:@chip; border-radius:8px; padding:2px 1px;}
         QLabel#badge {background:@tint; border-radius:8px;}
         QPushButton {background:@chip; border:1px solid transparent; border-radius:6px; padding:4px 10px;}
         QPushButton:disabled {color:@off;}

@@ -15,6 +15,8 @@ Branch Outline::decode(const QJsonObject &o) {
     b.directAllocated = o["directAllocated"].toInteger();
     b.modified = o["modified"].toInteger();
     b.hidden = o["hidden"].toBool();
+    b.pending = o["pending"].toBool();
+    b.cloud = o["cloud"].toBool();
     return b;
 }
 void Outline::replace(QList<Branch> data) {
@@ -31,20 +33,22 @@ void Outline::refresh() {
     endResetModel();
 }
 void Outline::arrange() {
-    for (int id = 0; id < nodes.size(); ++id) {
-        auto &n = nodes[id];
-        n.visible.clear();
-        for (int child : std::as_const(n.children)) {
-            const auto &b = nodes[child];
-            if ((pref.hidden || !b.hidden) && b.allocated >= pref.hideMB * 1000000LL) n.visible.append(child);
-        }
-        if (pref.loose && n.directFiles && n.directAllocated >= pref.hideMB * 1000000LL)
-            n.visible.append(looseId(id));
-        std::stable_sort(n.visible.begin(), n.visible.end(), [&](int a, int b) {
-            if (!pref.byName && metric(a) != metric(b)) return metric(a) > metric(b);
-            return QString::compare(name(a), name(b), Qt::CaseInsensitive) < 0;
-        });
+    for (int id = 0; id < nodes.size(); ++id)
+        arrangeChildren(id);
+}
+void Outline::arrangeChildren(int id) {
+    auto &n = nodes[id];
+    n.visible.clear();
+    for (int child : std::as_const(n.children)) {
+        const auto &b = nodes[child];
+        if ((pref.hidden || !b.hidden) && b.allocated >= pref.hideMB * 1000000LL) n.visible.append(child);
     }
+    if (pref.loose && n.directFiles && n.directAllocated >= pref.hideMB * 1000000LL)
+        n.visible.append(looseId(id));
+    std::stable_sort(n.visible.begin(), n.visible.end(), [&](int a, int b) {
+        if (!pref.byName && metric(a) != metric(b)) return metric(a) > metric(b);
+        return QString::compare(name(a), name(b), Qt::CaseInsensitive) < 0;
+    });
 }
 QString Outline::path(int id) const {
     QStringList parts;
@@ -63,8 +67,8 @@ double Outline::share(int id, bool parent) const {
     return total > 0 ? double(metric(id)) / total : 0;
 }
 QString Outline::label(int id) const {
-    if (pref.mode == Percent) return pref.percent(share(id, true));
-    if (pref.mode == Files) return countText(metric(id));
+    if (pref.mode == Percent) return id ? pref.percent(share(id, true)) : "100 %";
+    if (pref.mode == Files) return countNoun(metric(id), "file");
     return pref.bytes(metric(id));
 }
 QList<int> Outline::parts(int id, qint64 &hidden) const {
@@ -116,8 +120,8 @@ static void bar(QPainter &p, const QRectF &r, const Prefs &pref, double fraction
     auto filled = r;
     filled.setWidth(std::clamp(fraction * r.width(), 2., r.width()));
     QLinearGradient g(filled.topLeft(), filled.topRight());
-    g.setColorAt(0, QColor("#74b9ff"));
-    g.setColorAt(1, QColor("#3875f4"));
+    g.setColorAt(0, pref.barStart);
+    g.setColorAt(1, pref.barEnd);
     p.setBrush(g);
     p.drawRoundedRect(filled, 3, 3);
 }
@@ -129,8 +133,8 @@ void TreeRow::paint(QPainter *p, const QStyleOptionViewItem &o, const QModelInde
     p->save();
     p->setRenderHint(QPainter::Antialiasing);
     if (o.state & QStyle::State_Selected) p->fillRect(o.rect, pref.dark ? "#304d72" : "#dbeaff");
-    if (n.hidden) p->setOpacity(.62);
-    auto text = tree.label(id);
+    if (n.hidden || n.pending || n.cloud) p->setOpacity(.62);
+    auto text = n.pending ? QString("…") : n.cloud ? QString("In the cloud") : tree.label(id);
     const int tw = qMax(67, o.fontMetrics.horizontalAdvance(text) + 3);
     p->setPen(pref.muted());
     p->drawText(r, Qt::AlignRight | Qt::AlignVCenter, text);
@@ -146,7 +150,7 @@ void TreeRow::paint(QPainter *p, const QStyleOptionViewItem &o, const QModelInde
     icon.paint(p, r.left(), r.center().y() - 8, 17, 17);
     r.setLeft(r.left() + 22);
     QFont f = o.font;
-    f.setWeight(tree.share(id, false) * 100 >= pref.bold ? QFont::DemiBold : QFont::Normal);
+    f.setWeight(pref.bold > 0 && tree.share(id, false) * 100 >= pref.bold ? QFont::DemiBold : QFont::Normal);
     p->setFont(f);
     p->setPen(pref.text());
     p->drawText(r, Qt::AlignVCenter, p->fontMetrics().elidedText(tree.name(id), Qt::ElideMiddle, r.width()));
@@ -164,6 +168,10 @@ Row Row::file(const QJsonObject &f) {
     r.allocated = f["allocated"].toInteger();
     r.size = f["size"].toInteger();
     r.kind = r.name.lastIndexOf('.') > 0 ? fileGroup("." + r.name.section('.', -1)) : "File";
+    if (!f["counted"].toBool(true)) {
+        r.kind = "Hard link (counted elsewhere)";
+        r.note = "Hard link counted elsewhere";
+    }
     return r;
 }
 void Listing::set(QList<Column> headers, QList<Row> items) {
@@ -208,7 +216,9 @@ QVariant Listing::data(const QModelIndex &index, int role) const {
         if (field == Change && r.change && *r.change) return QColor(*r.change > 0 ? "#e28323" : "#20a36d");
         if (r.hidden || field == Location || field == Kind || field == Note) return pref.muted();
     }
-    if (role == Qt::ToolTipRole) return (field == Note ? r.note : native(r.path)).toHtmlEscaped();
+    if (role == Qt::ToolTipRole)
+        return (field == Note ? r.note : native(r.path) + (r.note.isEmpty() ? QString() : "\n" + r.note))
+            .toHtmlEscaped();
     if (!raw && role != Qt::DisplayRole) return {};
     switch (field) {
     case Name:
@@ -253,4 +263,62 @@ void SizeBar::paint(QPainter *p, const QStyleOptionViewItem &o, const QModelInde
     bar(*p, {o.rect.left() + 7., o.rect.center().y() - 3., double(width), 6}, pref,
         i.data(Qt::UserRole).toDouble());
     p->restore();
+}
+
+// The scanner appends stable IDs in breadth-first order. Charge each new
+// direct-size increment to its ancestors once, including directory storage.
+bool Outline::applyBatch(const QJsonArray &batch) {
+    int size = int(nodes.size());
+    for (const auto &o : batch) {
+        auto v = o.toObject();
+        int i = v["id"].toInt(-1), p = v["parent"].toInt(-2);
+        if (i < 0 || i > size || (i == 0 ? p != -1 : p < 0 || p >= i)) return false;
+        if (i == size)
+            ++size;
+        else if (i >= nodes.size() || nodes[i].parent != p)
+            return false;
+    }
+    // Re-sort only the siblings whose metrics changed since the last frame.
+    QSet<int> changed;
+    beginResetModel();
+    for (const auto &o : batch) {
+        auto v = o.toObject();
+        int i = v["id"].toInt(), p = v["parent"].toInt();
+        bool created = i == nodes.size();
+        if (created) {
+            nodes.append(Branch{});
+            if (p >= 0) nodes[p].children.append(i);
+        }
+        auto &n = nodes[i];
+        auto value = decode(v);
+        qint64 bytes = value.directAllocated + v["directoryBytes"].toInteger();
+        auto dBytes = bytes - n.ownBytes, dSize = value.directSize - n.directSize;
+        int dFiles = value.directFiles - n.directFiles;
+        int errors = value.unreadable - n.ownErrors;
+        n.name = value.name;
+        n.key = value.key;
+        n.parent = p;
+        n.hidden = value.hidden;
+        n.pending = value.pending;
+        n.cloud = value.cloud;
+        n.ownBytes = bytes;
+        n.ownErrors = value.unreadable;
+        n.directSize = value.directSize;
+        n.directFiles = value.directFiles;
+        n.directAllocated = value.directAllocated;
+        for (int j = i; j >= 0; j = nodes[j].parent) {
+            auto &a = nodes[j];
+            if (j != i || dFiles || dBytes || dSize) changed.insert(j);
+            a.allocated += dBytes;
+            a.size += dSize;
+            a.files += dFiles;
+            a.unreadable += errors;
+            if (created && j != i) ++a.folders;
+            a.modified = qMax(a.modified, value.modified);
+        }
+    }
+    for (int id : std::as_const(changed))
+        arrangeChildren(id);
+    endResetModel();
+    return true;
 }

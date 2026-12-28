@@ -50,10 +50,28 @@ final class ScanTests: XCTestCase {
         XCTAssertTrue(scan.children(of: 99).isEmpty)
     }
 
+    func testWordOrderAccentsAndSearchLimit() throws {
+        try write("Résumé 2025/January report.txt", 500)
+        try write("Résumé 2025/February report.txt", 800)
+        try write("Résumé 2025/.report.txt", 1000)
+        let scan = try DiskScan.scan(root.path, top: 0)
+        XCTAssertEqual(scan.searchFolders("2025 ＲＥＳＵＭＥ").first?.files, 3)
+        let files = scan.fileMatches("TXT report", startingAt: 1, logical: true)
+        XCTAssertEqual(files.count, 3)
+        XCTAssertEqual(files.files.map(\.size), [1000, 800, 500])
+        XCTAssertEqual(scan.fileMatches("January report", startingAt: 1).count, 1)
+    }
+
     func testHardLinksCountOnce() throws {
         let source = try write("one.txt", 12_345)
         try fm.linkItem(at: source, to: root.appendingPathComponent("second.txt"))
-        let summary = try DiskScan.scan(root.path).summary
+        let scan = try DiskScan.scan(root.path)
+        let summary = scan.summary
+        var rows: [LargeFile] = []
+        XCTAssertTrue(scan.visitFiles(in: 0) { rows.append($0) })
+        XCTAssertEqual(rows.filter { $0.counted }.count, 1)
+        XCTAssertEqual(rows.reduce(0) { $0 + $1.allocated }, summary.root.directAllocated)
+        XCTAssertEqual(scan.fileMatches(".txt", startingAt: 0).files.last?.allocated, 0)
         XCTAssertEqual(summary.root.size, 12_345)
         XCTAssertEqual(summary.root.files, 1)
         XCTAssertEqual(summary.duplicateLinks, 1)

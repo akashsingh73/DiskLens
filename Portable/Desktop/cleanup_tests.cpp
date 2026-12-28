@@ -139,5 +139,30 @@ int main(int argc, char **argv) {
     });
     restore->click();
     CHECK(refused && !QFileInfo::exists(file) && QFileInfo::exists(reused));
+    CHECK(root.mkpath("Sample/.cache/child"));
+    auto cached = root.filePath("Sample/.cache/keep this.txt");
+    CHECK(write(cached, "cached") && write(root.filePath("Sample/.cache/child/item"), "other"));
+    action->click();
+    CHECK(waitFor(ready));
+    auto *tabs = w.findChild<QTabBar *>();
+    CHECK(tabs);
+    tabs->setCurrentIndex(Suggestions);
+    auto *move = w.findChild<QPushButton *>("moveSuggestion");
+    CHECK(waitFor([&] { return move && move->isVisible(); }));
+    QTimer::singleShot(0, &w, [&] {
+        if (auto *modal = qobject_cast<QDialog *>(app.activeModalWidget())) {
+            if (auto *yes = modal->findChild<QPushButton *>("danger"))
+                yes->click();
+            else
+                modal->reject();
+        }
+    });
+    move->click();
+    CHECK(waitFor([&] { return action->text() == "Rescan" && !QFileInfo::exists(cached); }));
+    CHECK(tabs->currentIndex() == Suggestions && QFileInfo(root.filePath("Sample/.cache")).isDir());
+    CHECK(!QFileInfo::exists(root.filePath("Sample/.cache/child")) && restore->isVisible());
+    restore->click();
+    CHECK(waitFor([&] { return action->text() == "Rescan" && QFileInfo::exists(cached); }));
+    CHECK(QFileInfo::exists(root.filePath("Sample/.cache/child/item")));
     return 0;
 }

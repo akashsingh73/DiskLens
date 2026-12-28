@@ -79,12 +79,14 @@ Window::Window() : model(pref, this), listing(pref, this), proxy(this) {
     const int side = QSettings().value("sidebar", int(width() * .26)).toInt();
     split->setSizes({side, width() - side});
     layout->addWidget(split, 1);
+    setupSearch();
     applyPrefs();
     connectUI();
     welcome("Choose a place to scan, or drop any folder onto this window.");
 }
 
 Window::~Window() {
+    qApp->removeEventFilter(this);
     stop();
 }
 
@@ -111,14 +113,15 @@ QWidget *Window::toolbar() {
     l->addWidget(restore);
     connect(restore, &QPushButton::clicked, this, &Window::undo);
     l->addStretch();
-    search = new QLineEdit;
-    search->setObjectName("search");
-    search->setPlaceholderText("Search files and folders");
-    search->setToolTip("Search this scan (Ctrl+F)");
-    search->setClearButtonEnabled(true);
-    search->addAction(glyph(SearchIcon), QLineEdit::LeadingPosition);
-    search->setFixedWidth(208);
-    l->addWidget(search);
+    searchButton = button("Search", "searchButton", "Search this scan (Ctrl+F)");
+    searchButton->setFixedWidth(181);
+    auto *key = new QHBoxLayout(searchButton);
+    key->setContentsMargins(0, 0, 9, 0);
+    auto *shortcut = label("Ctrl+F", "caption");
+    shortcut->setAttribute(Qt::WA_TransparentForMouseEvents);
+    key->addStretch();
+    key->addWidget(shortcut);
+    l->addWidget(searchButton);
     l->addWidget(settings);
     auto *menu = new QMenu(scanButton);
     scanButton->setMenu(menu);
@@ -189,7 +192,7 @@ QWidget *Window::sidebar() {
     auto *review = button("Details", "link");
     connect(review, &QPushButton::clicked, this, &Window::issues);
     issue->addWidget(review);
-    cards->addWidget(issuePanel);
+    issue->setContentsMargins(0, 7, 0, 0);
     auto *card = frame("panel");
     auto *c = new QVBoxLayout(card);
     c->setContentsMargins(12, 12, 12, 12);
@@ -223,17 +226,48 @@ QWidget *Window::sidebar() {
     disk->setFixedHeight(8);
     disk->setTextVisible(false);
     disk->setRange(0, 10000);
+    makeLiveStrip();
+    c->addWidget(liveStrip);
     c->addWidget(disk);
     diskInfo = label({}, "muted");
     diskInfo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    c->addWidget(diskInfo);
+    auto *key = new QHBoxLayout;
+    legend = label({}, "caption");
+    legend->setTextFormat(Qt::RichText);
+    key->addWidget(legend);
+    diskInfo->setObjectName("caption");
+    diskInfo->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    key->addWidget(diskInfo, 1);
+    c->addLayout(key);
     auto *chips = new QHBoxLayout;
     fileCount = label({}, "chip");
     folderCount = label({}, "chip");
-    chips->addWidget(fileCount);
-    chips->addWidget(folderCount);
+    auto chip = [&](QLabel *value, Glyph icon) {
+        auto *pill = frame("chip");
+        auto *row = new QHBoxLayout(pill);
+        row->setContentsMargins(7, 0, 7, 0);
+        row->setSpacing(3);
+        auto *picture = label({});
+        picture->setPixmap(glyph(icon, pref.muted()).pixmap(12, 12));
+        row->addWidget(picture);
+        row->addWidget(value);
+        chips->addWidget(pill);
+    };
+    chip(fileCount, FileIcon);
+    chip(folderCount, FolderIcon);
     chips->addStretch();
     c->addLayout(chips);
+    cloudAction = button({}, "link");
+    cloudAction->hide();
+    c->addWidget(cloudAction, 0, Qt::AlignLeft);
+    connect(cloudAction, &QPushButton::clicked, this, [this] {
+        if (replacement)
+            cancelRefresh();
+        else
+            refreshInPlace(true);
+    });
+    scanIssue->setObjectName("caption");
+    c->addWidget(issuePanel);
     cards->addWidget(card);
     l->addLayout(cards);
     auto *scale = new QHBoxLayout;
@@ -359,6 +393,8 @@ QWidget *Window::workspace() {
     chartBar = frame("subhead");
     auto *sub = new QHBoxLayout(chartBar);
     sub->setContentsMargins(16, 10, 16, 10);
+    chartIcon = label({});
+    sub->addWidget(chartIcon);
     subTitle = label({}, "heading");
     subTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     sub->addWidget(subTitle, 1);
@@ -380,6 +416,13 @@ QWidget *Window::workspace() {
         showView();
     };
     l->addWidget(plot);
+    changeSummary = frame("changeSummary");
+    auto *changeLine = new QHBoxLayout(changeSummary);
+    changeLine->setContentsMargins(16, 4, 14, 10);
+    changeLine->setSpacing(6);
+    changeLine->addStretch();
+    changeSummary->hide();
+    l->addWidget(changeSummary);
     views = new QStackedWidget;
     table = new QTableView;
     table->setObjectName("results");
@@ -408,6 +451,12 @@ QWidget *Window::workspace() {
     empty->setAlignment(Qt::AlignCenter);
     empty->setWordWrap(true);
     empty->setMargin(24);
+    review = new QScrollArea;
+    review->setWidgetResizable(true);
+    review->setFrameShape(QFrame::NoFrame);
+    review->setObjectName("review");
+    review->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    views->addWidget(review);
     views->addWidget(table);
     views->addWidget(map);
     views->addWidget(empty);
@@ -431,24 +480,46 @@ void Window::fitTabs() {
 }
 void Window::resizeEvent(QResizeEvent *e) {
     QMainWindow::resizeEvent(e);
+    if (searchPanel && searchPanel->isVisible()) placeSearch();
     QTimer::singleShot(0, this, [this] {
         fitTabs();
         setPath();
     });
 }
 bool Window::eventFilter(QObject *object, QEvent *e) {
-    if (object == search && e->type() == QEvent::KeyPress) {
-        int key = static_cast<QKeyEvent *>(e)->key();
-        if (key == Qt::Key_Escape) {
-            search->clear();
-            tree->setFocus();
-            return true;
+    if (e->type() == QEvent::MouseButtonPress && isActiveWindow()) {
+        auto button = static_cast<QMouseEvent *>(e)->button();
+        if (button == Qt::BackButton || button == Qt::ForwardButton) {
+            if (auto *widget = qobject_cast<QWidget *>(object); widget && widget->window() == this) {
+                (button == Qt::BackButton ? back : forward)->click();
+                return true;
+            }
         }
-        if ((key == Qt::Key_Down || key == Qt::Key_Up) && !search->text().trimmed().isEmpty() &&
-            !searchTimer.isActive() && proxy.rowCount()) {
-            int row = table->currentIndex().row() + (key == Qt::Key_Down ? 1 : -1);
-            table->setCurrentIndex(proxy.index(qBound(0, row, proxy.rowCount() - 1), 0));
-            return true;
+    }
+    if (searchPanel && searchPanel->isVisible()) {
+        if (e->type() == QEvent::MouseButtonPress) {
+            auto *w = qobject_cast<QWidget *>(object);
+            if (w && w->window() == this && w != searchButton && w != searchPanel &&
+                !searchPanel->isAncestorOf(w))
+                closeSearch();
+        }
+        if ((object == search || object == hits) && e->type() == QEvent::KeyPress) {
+            int key = static_cast<QKeyEvent *>(e)->key();
+            if (key == Qt::Key_Escape) {
+                closeSearch();
+                tree->setFocus();
+                return true;
+            }
+            if (key == Qt::Key_Down || key == Qt::Key_Up) {
+                if (hits->count())
+                    hits->setCurrentRow(
+                        qBound(0, hits->currentRow() + (key == Qt::Key_Down ? 1 : -1), hits->count() - 1));
+                return true;
+            }
+            if (key == Qt::Key_Return || key == Qt::Key_Enter) {
+                chooseMatch(hits->currentRow());
+                return true;
+            }
         }
     }
     return QMainWindow::eventFilter(object, e);
@@ -467,7 +538,10 @@ void Window::dropEvent(QDropEvent *e) {
 }
 void Window::applyPrefs() {
     setStyleSheet(pref.stylesheet());
+    measures->button(pref.mode)->setChecked(true);
+    chartChoices->button(pref.pie ? 0 : 1)->setChecked(true);
     auto c = pref.muted();
+    searchButton->setIcon(glyph(SearchIcon, c));
     scanButton->setIcon(glyph(SearchIcon, c));
     action->setIcon(glyph(scanning ? StopIcon : RefreshIcon, c));
     back->setIcon(glyph(BackIcon, c));
@@ -488,20 +562,20 @@ void Window::connectUI() {
         fitTabs();
         setPath();
     });
+    tick.setInterval(500);
+    connect(&tick, &QTimer::timeout, this, &Window::displayProgress);
     connect(start, &QPushButton::clicked, this, &Window::choose);
     connect(settings, &QPushButton::clicked, this, &Window::preferences);
     connect(action, &QPushButton::clicked, this, [this] {
         if (scanning) {
-            stop();
-            welcome("Scan stopped.");
+            stopKeepingResults();
         } else
             scan(rootPath);
     });
     connect(measures, &QButtonGroup::idClicked, this, &Window::setMeasure);
     connect(chartChoices, &QButtonGroup::idClicked, this, [this](int n) {
         pref.pie = !n;
-        pref.write();
-        showView();
+        changeSettings();
     });
     connect(unit, &QPushButton::clicked, this, [this] {
         QMenu m(this);
@@ -523,52 +597,54 @@ void Window::connectUI() {
         if (scope) enter(model.parentId(scope));
     });
     connect(tree->selectionModel(), &QItemSelectionModel::currentChanged, this, [this](QModelIndex i) {
-        if (i.isValid() && !updating && !scanning) enter(Outline::id(i));
+        if (i.isValid() && !updating) enter(Outline::id(i));
     });
     connect(tabs, &QTabBar::currentChanged, this, [this](int i) {
         if (updating) return;
         QSettings().setValue("view", i);
-        QSignalBlocker block(search);
-        searchTimer.stop();
-        search->clear();
+        closeSearch();
         fitTabs();
         showView();
     });
-    connect(tabs, &QTabBar::tabBarClicked, this, [this](int i) {
-        if (i == tabs->currentIndex() && !search->text().isEmpty()) search->clear();
-    });
-    search->installEventFilter(this);
-    searchTimer.setInterval(180);
-    searchTimer.setSingleShot(true);
-    connect(&searchTimer, &QTimer::timeout, this, &Window::runSearch);
-    connect(search, &QLineEdit::textChanged, this, [this](const QString &text) {
-        ++token;
-        searchTimer.stop();
-        if (readingFiles) filesFor = -1;
-        readingFiles = false;
-        if (updating) return;
-        if (text.trimmed().isEmpty())
-            showView();
-        else
-            searchTimer.start();
-    });
-    connect(search, &QLineEdit::returnPressed, this, [this] {
-        if (!search->text().trimmed().isEmpty() && !searchTimer.isActive() && !listing.rows.isEmpty())
-            activate(table->currentIndex().isValid() ? table->currentIndex() : proxy.index(0, 0));
-    });
+    qApp->installEventFilter(this);
     connect(table, &QTableView::activated, this, &Window::activate);
+    connect(table->horizontalHeader(), &QHeaderView::sortIndicatorChanged, this,
+            [this](int column, Qt::SortOrder order) {
+                if (listView < 0 || column < 0 || column >= listing.columns.size() ||
+                    !table->updatesEnabled())
+                    return;
+                QSettings prefs;
+                auto key = QString("sort/%1/").arg(listView);
+                prefs.setValue(key + "field", int(listing.columns[column].field));
+                prefs.setValue(key + "ascending", order == Qt::AscendingOrder);
+            });
+    connect(table->horizontalHeader(), &QHeaderView::sectionResized, this,
+            [this](int column, int, int width) {
+                if (listView < 0 || column <= 0 || column >= listing.columns.size() || width < 72 ||
+                    !table->updatesEnabled())
+                    return;
+                QSettings().setValue(QString("width/%1/%2").arg(listView).arg(listing.columns[column].field),
+                                     width);
+            });
     connect(table->horizontalHeader(), &QHeaderView::customContextMenuRequested, this, [this](QPoint pos) {
         QMenu m(this);
         for (int i = 1; i < listing.columns.size(); ++i) {
             auto *a = m.addAction(listing.columns[i].title, this, [this, i] {
                 bool hide = !table->isColumnHidden(i);
                 table->setColumnHidden(i, hide);
-                QSettings().setValue(
-                    QString("columns/%1/%2").arg(tabs->currentIndex()).arg(listing.columns[i].field), hide);
+                QSettings().setValue(QString("columns/%1/%2").arg(listView).arg(listing.columns[i].field),
+                                     hide);
             });
             a->setCheckable(true);
             a->setChecked(!table->isColumnHidden(i));
         }
+        m.addSeparator();
+        m.addAction("Reset Columns", this, [this] {
+            QSettings prefs;
+            for (auto group : {"sort", "width", "columns"})
+                prefs.remove(QString("%1/%2").arg(group).arg(listView));
+            showView();
+        });
         m.exec(table->horizontalHeader()->mapToGlobal(pos));
     });
     for (auto *v : QList<QAbstractItemView *>{tree, table})
@@ -580,7 +656,6 @@ void Window::connectUI() {
             context(selection(), v->viewport()->mapToGlobal(pt));
         });
     map->navigate = [this](int id) {
-        if (scanning) return;
         if (id < 0) tabs->setCurrentIndex(Details);
         enter(id);
     };
@@ -598,15 +673,15 @@ void Window::connectUI() {
         if (!scanning && action->isEnabled()) action->click();
     });
     shortcut("Ctrl+.", [this] {
-        if (scanning) action->click();
+        if (scanning)
+            action->click();
+        else if (readingCloud)
+            cancelRefresh();
     });
     shortcut("Ctrl+Shift+H", [this] {
         if (!scanning) scan(QDir::homePath());
     });
-    shortcut("Ctrl+F", [this] {
-        search->setFocus();
-        search->selectAll();
-    });
+    shortcut("Ctrl+F", [this] { openSearch(); });
     shortcut("Ctrl+,", [this] { preferences(); });
     shortcut("Ctrl+Shift+.", [this] {
         pref.hidden = !pref.hidden;
@@ -619,11 +694,24 @@ void Window::connectUI() {
     });
     shortcut("Ctrl+Alt+N", newInstance);
     shortcut("Ctrl+Shift+Up", [this] { enter(0); });
+    shortcut("Ctrl+[", [this] { back->click(); });
+    shortcut("Ctrl+]", [this] { forward->click(); });
+    shortcut("Ctrl+Up", [this] { up->click(); });
     shortcut("Alt+Left", [this] { back->click(); });
     shortcut("Alt+Right", [this] { forward->click(); });
     shortcut("Alt+Up", [this] { up->click(); });
     shortcut("Ctrl+Z", [this] {
         if (!search->hasFocus()) undo();
+    });
+    shortcut("Ctrl+Shift+C", [this] {
+        QStringList paths;
+        for (const auto &row : selection())
+            if (!row.path.isEmpty()) paths << native(row.path);
+        if (!paths.isEmpty()) QApplication::clipboard()->setText(paths.join('\n'));
+    });
+    shortcut("Ctrl+Return", [this] {
+        const auto items = selection();
+        if (items.size() == 1 && !items.first().key.isEmpty()) reveal(items.first());
     });
     shortcut("Delete", [this] {
         if (tree->hasFocus() || table->hasFocus()) removeItems(selection(), false);
@@ -650,9 +738,14 @@ void Window::setMeasure(int mode) {
 }
 void Window::changeSettings() {
     pref.write();
+    for (auto *widget : QApplication::topLevelWidgets()) {
+        if (auto *window = dynamic_cast<Window *>(widget)) window->reloadSettings();
+    }
+}
+void Window::reloadSettings() {
     pref.read();
     applyPrefs();
-    if (model.nodes.isEmpty() || scanning) return;
+    if (model.nodes.isEmpty()) return;
     updating = true;
     QList<int> expanded;
     for (QModelIndex i = model.item(0); i.isValid(); i = tree->indexBelow(i))
@@ -665,7 +758,9 @@ void Window::changeSettings() {
     int target = scope;
     for (int i = scope; i != -1; i = model.parentId(i))
         if (!model.item(i).isValid()) target = model.parentId(i);
+    bool reopen = searchPanel->isVisible();
     enter(target, false);
+    if (reopen) openSearch();
 }
 
 void Window::setPath() {
@@ -678,8 +773,8 @@ void Window::setPath() {
     const auto &b = model.nodes[directory(scope)];
     const bool files = scope < 0;
     auto bytes = pref.bytes(files ? b.directAllocated : b.allocated);
-    auto text = bytes + " on disk  ·  " + countText(files ? b.directFiles : b.files) + " files  ·  " +
-                countText(files ? 0 : b.folders) + " folders";
+    auto text = bytes + " on disk  ·  " + countNoun(files ? b.directFiles : b.files, "file") + "  ·  " +
+                countNoun(files ? 0 : b.folders, "folder");
     pathInfo->setText(text);
     pathInfo->setToolTip(text);
     QList<int> chain;
@@ -717,9 +812,7 @@ void Window::setPath() {
         auto *piece = button(name.replace("&", "&&"), "plain", native(model.path(id)).toHtmlEscaped());
         if (id == scope) piece->setStyleSheet("font-weight:600");
         if (n == first) piece->setIcon(glyph(FolderIcon));
-        connect(piece, &QPushButton::clicked, this, [this, id] {
-            if (!scanning) enter(id);
-        });
+        connect(piece, &QPushButton::clicked, this, [this, id] { enter(id); });
         crumbs->addWidget(piece);
         piece->show();
     }
@@ -734,9 +827,10 @@ void Window::step(int direction) {
 }
 
 void Window::enter(int id, bool record) {
-    if (scanning || id == -1 || directory(id) >= model.nodes.size()) return;
+    if (id == -1 || directory(id) >= model.nodes.size()) return;
+    if (scanning && record) restorePath.clear();
     updating = true;
-    search->clear();
+    closeSearch();
     if (record && (navigation.isEmpty() || id != scope)) {
         navigation.resize(navigation.isEmpty() ? 0 : location + 1);
         navigation.append(id);

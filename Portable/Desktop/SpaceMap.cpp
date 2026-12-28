@@ -48,6 +48,7 @@ static QList<QRectF> squarify(QList<double> areas, QRectF rect) {
 
 SpaceMap::SpaceMap(const Outline &model) : tree(model) {
     setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
     setObjectName("spaceMap");
     setMinimumSize(320, 260);
 }
@@ -102,7 +103,7 @@ void SpaceMap::paintMap(QPainter &p) {
         const auto &t = tiles.at(index);
         if (index == 0 && !t.leaf) continue;
         QRectF r = t.bounds.adjusted(.7, .7, -.7, -.7);
-        QColor base = swatch(pref.byDepth ? 0 : t.branch);
+        QColor base = swatch(pref.byDepth ? qMax(0, t.depth - 1) : t.branch);
         double factor = qMax(0, t.depth - 1) / double(qMax(1, pref.depth - 1));
         double sat = base.hsvSaturationF() * (1 - .45 * factor);
         double val = base.valueF() + (1 - base.valueF()) * .7 * factor;
@@ -164,58 +165,83 @@ void SpaceMap::paintChart(QPainter &p) {
     qint64 hidden;
     auto ids = tree.parts(scope, hidden);
     const auto &pref = tree.pref;
-    auto total = tree.metric(scope);
+    qint64 total = hidden;
+    for (int id : ids)
+        total += tree.metric(id);
     if (ids.isEmpty() || !total) {
         p.setPen(pref.muted());
         p.drawText(rect(), Qt::AlignCenter, "No items to chart");
         return;
     }
-    const int maxItems = qBound(4, (height() - 30) / 26, 13);
-    const int n = qMin(int(ids.size()), maxItems - 1);
+    const int n = qMin(int(ids.size()), 12);
     qint64 remainder = hidden;
     for (int i = n; i < ids.size(); ++i)
         remainder += tree.metric(ids[i]);
     int other = int(ids.size()) - n;
     ids.resize(n);
     if (remainder) ids.append(-1);
-    const int size = qMin(qMin(width() * 2 / 5, height() - 48), 390);
-    const QRectF outer(24, 22, size, size);
-    const QRectF inner = outer.adjusted(size * .153, size * .153, -size * .153, -size * .153);
-    int left = pref.pie ? size + 54 : 22;
-    int rowHeight = qMin(32, (height() - 26) / int(ids.size()));
+    const int size = qMin(qMin(width() * 2 / 5, height() - 48), 300);
+    const QRectF outer(16, 10, size, size);
+    const QRectF inner = outer.adjusted(size * .19, size * .19, -size * .19, -size * .19);
+    int left = pref.pie ? size + 44 : 16;
+    int rowHeight = qMin(pref.pie ? 26 : 30, (height() - 18) / int(ids.size()));
+    QSet<QString> labels;
     double angle = 90;
     for (int i = 0; i < ids.size(); ++i) {
         int id = ids[i];
         auto value = id == -1 ? remainder : tree.metric(id);
         double ratio = double(value) / total;
-        QColor color = swatch(id == -1 ? -1 : i);
+        QColor color = id < -1 ? QColor("#b7bbc2") : swatch(id == -1 ? -1 : i);
         if (i == hovered) color = color.lighter(114);
         QPainterPath sector;
         if (pref.pie) {
-            sector.arcMoveTo(outer, angle);
-            sector.arcTo(outer, angle, -360 * ratio);
-            angle -= 360 * ratio;
-            sector.arcTo(inner, angle, 360 * ratio);
+            // Inset the two arcs independently, keeping the gap the same
+            // width at both radii. Very small sectors still get a thin slice.
+            const double sweep = 360 * ratio;
+            const double radius = qMin(3., ratio * size * .25);
+            const double gap = ids.size() == 1 ? 0. : radius + 1.2;
+            const double a = qMin(.44 * sweep, qRadiansToDegrees(2 * gap / outer.width()));
+            const double b = qMin(.44 * sweep, qRadiansToDegrees(2 * gap / inner.width()));
+            auto outside = outer.adjusted(radius, radius, -radius, -radius);
+            auto inside = inner.adjusted(-radius, -radius, radius, radius);
+            sector.arcMoveTo(outside, angle - a);
+            sector.arcTo(outside, angle - a, 2 * a - sweep);
+            angle -= sweep;
+            sector.arcTo(inside, angle + b, sweep - 2 * b);
             sector.closeSubpath();
-            p.setPen(QPen(QColor(pref.dark ? "#222327" : "white"), 2));
+            p.setPen(QPen(color, 2 * radius, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             p.setBrush(color);
             p.drawPath(sector);
         }
-        int y = 18 + i * rowHeight;
-        QRectF row(left, y, width() - left - 24, rowHeight);
+        int y = 9 + i * rowHeight;
+        QRectF row(left, y, qMin(pref.pie ? 410 : width(), width() - left - 24), rowHeight);
+        if (i == hovered && id != -1) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(pref.dark ? "#323e50" : "#edf4ff"));
+            p.drawRoundedRect(row, 6, 6);
+        }
         tiles.append({id, i, 1, row, sector});
         p.setPen(Qt::NoPen);
         p.setBrush(color);
         p.drawRoundedRect(QRectF(left + 4, y + rowHeight / 2 - 5, 10, 10), 3, 3);
-        const int space = pref.pie ? int(row.width()) - 192 : int(row.width()) / 3;
-        QString name = id < 0 ? (other ? QString("Other (%1 more)").arg(other) : "Hidden") : tree.name(id);
+        const int space = pref.pie ? qMax(0, int(row.width()) - 165) : int(row.width()) / 3;
+        QString name = id < -1    ? "Files in this folder"
+                       : id == -1 ? (other ? QString("Other (%1 more)").arg(other) : "Hidden")
+                                  : tree.name(id);
+        const auto base = name;
+        for (int j = 2; labels.contains(name); ++j)
+            name = base + QString(" (%1)").arg(j);
+        labels.insert(name);
         p.setPen(pref.text());
         p.drawText(row.adjusted(24, 0, 0, 0), Qt::AlignVCenter,
                    p.fontMetrics().elidedText(name, Qt::ElideMiddle, space));
-        QString number = pref.mode == Files ? countText(value) : pref.bytes(value);
-        p.drawText(row.adjusted(0, 0, -77, 0), Qt::AlignVCenter | Qt::AlignRight, number);
+        QString number = id != -1             ? tree.label(id)
+                         : pref.mode == Files ? countNoun(value, "file")
+                                              : pref.bytes(value);
+        p.drawText(row.adjusted(0, 0, -54, 0), Qt::AlignVCenter | Qt::AlignRight, number);
         p.setPen(pref.muted());
-        p.drawText(row, Qt::AlignVCenter | Qt::AlignRight, pref.percent(ratio));
+        p.drawText(row.adjusted(0, 0, -5, 0), Qt::AlignVCenter | Qt::AlignRight,
+                   QLocale().toString(100 * ratio, 'f', 0) + " %");
         if (!pref.pie) {
             int available = qMax(1, int(row.width()) - space - 212);
             QRectF r(left + space + 35, row.center().y() - 5, available, 10);
@@ -230,7 +256,7 @@ void SpaceMap::paintChart(QPainter &p) {
     }
     if (pref.pie) {
         p.setPen(pref.muted());
-        p.drawText(inner.translated(0, 12), Qt::AlignCenter, QString("%1 items").arg(ids.size()));
+        p.drawText(inner.translated(0, 12), Qt::AlignCenter, countNoun(ids.size(), "item"));
         QFont bold = font();
         bold.setBold(true);
         bold.setPixelSize(17);
@@ -267,7 +293,39 @@ void SpaceMap::mouseMoveEvent(QMouseEvent *e) {
     if (hint) hint(text);
     update();
 }
+void SpaceMap::mouseReleaseEvent(QMouseEvent *e) {
+    auto i = hit(e->position());
+    if (chart && e->button() == Qt::LeftButton && i >= 0 && tiles[i].id != -1 && navigate)
+        navigate(tiles[i].id);
+    else if (!chart && i >= 0) {
+        hovered = i;
+        update();
+    }
+}
+void SpaceMap::keyPressEvent(QKeyEvent *e) {
+    if (tiles.isEmpty()) return;
+    if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
+        if (hovered >= 0 && hovered < tiles.size() && tiles[hovered].id != -1 && navigate)
+            navigate(tiles[hovered].id);
+        return;
+    }
+    int dir = e->key() == Qt::Key_Right || e->key() == Qt::Key_Down ? 1
+              : e->key() == Qt::Key_Up || e->key() == Qt::Key_Left  ? -1
+                                                                    : 0;
+    if (!dir) {
+        QWidget::keyPressEvent(e);
+        return;
+    }
+    for (int count = 0; count < tiles.size(); ++count) {
+        hovered = (hovered + dir + int(tiles.size())) % int(tiles.size());
+        if (tiles[hovered].id != -1 && tiles[hovered].id != scope) break;
+    }
+    auto id = tiles[hovered].id;
+    if (id != -1 && hint) hint(native(tree.path(id)) + "   ·   " + tree.label(id));
+    update();
+}
 void SpaceMap::mouseDoubleClickEvent(QMouseEvent *e) {
+    if (chart) return;
     int i = hit(e->position());
     if (e->button() == Qt::LeftButton && i >= 0 && tiles[i].id != -1 && navigate) navigate(tiles[i].id);
 }

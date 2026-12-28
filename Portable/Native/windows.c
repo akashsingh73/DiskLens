@@ -11,11 +11,17 @@
 struct DLDirectory {
     HANDLE search;
     WIN32_FIND_DATAW entry;
-    int first;
+    int first, scanning;
     wchar_t *path;
     size_t prefix;
     char name[4 * MAX_PATH];
 };
+
+int dl_stop_requested(void) {
+    DWORD bytes = 0;
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    return input && PeekNamedPipe(input, NULL, 0, NULL, &bytes, NULL) && bytes > 0;
+}
 
 static wchar_t *wide(const char *input) {
     int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input, -1, NULL, 0);
@@ -61,12 +67,12 @@ static int skip(DWORD attrs) {
                        recallOnOpen | recallOnData));
 }
 
-static int metadata(const wchar_t *path, DWORD attrs, DLInfo *info) {
+static int metadata(const wchar_t *path, DWORD attrs, DLInfo *info, int scanning) {
     memset(info, 0, sizeof(*info));
     if (attrs == INVALID_FILE_ATTRIBUTES) return 0;
     info->directory = !!(attrs & FILE_ATTRIBUTE_DIRECTORY);
     info->hidden = !!(attrs & FILE_ATTRIBUTE_HIDDEN);
-    if (skip(attrs)) { info->skipped = 1; return 1; }
+    if (skip(attrs) && (!scanning || !(attrs & FILE_ATTRIBUTE_REPARSE_POINT))) { info->skipped = 1; return 1; }
 
     HANDLE handle = CreateFileW(path, FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
@@ -79,6 +85,16 @@ static int metadata(const wchar_t *path, DWORD attrs, DLInfo *info) {
              GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard));
     if (ok) {
         info->skipped = skip(file.dwFileAttributes);
+        if (scanning && (file.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            // Validate the tag on the handle opened without following it.
+            // IO_REPARSE_TAG_CLOUD and CLOUD_1 ... CLOUD_F differ only in bits 12-15.
+            FILE_ATTRIBUTE_TAG_INFO tag;
+            if (GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+                (tag.ReparseTag & ~0x0000F000u) == 0x9000001Au) {
+                info->cloud = 1;
+                info->skipped = 0;
+            }
+        }
         info->directory = standard.Directory;
         info->size = standard.Directory ? 0 : standard.EndOfFile.QuadPart;
         info->allocated = standard.AllocationSize.QuadPart;
@@ -103,17 +119,18 @@ static int metadata(const wchar_t *path, DWORD attrs, DLInfo *info) {
 int dl_inspect(const char *path, DLInfo *info) {
     wchar_t *input = wide(path);
     if (!input) return 0;
-    int ok = metadata(input, GetFileAttributesW(input), info);
+    int ok = metadata(input, GetFileAttributesW(input), info, 0);
     free(input);
     return ok;
 }
 
-DLDirectory *dl_open(const char *path, DLInfo *info) {
+static DLDirectory *open_dir(const char *path, DLInfo *info, int scanning, int read_cloud) {
     wchar_t *input = wide(path);
     if (!input) return NULL;
     DLDirectory *dir = calloc(1, sizeof(*dir));
     if (!dir) { free(input); return NULL; }
     dir->search = INVALID_HANDLE_VALUE;
+    dir->scanning = scanning;
     dir->path = malloc((wcslen(input) + MAX_PATH + 12) * sizeof(wchar_t));
     if (!dir->path) { free(input); free(dir); return NULL; }
 
@@ -126,10 +143,11 @@ DLDirectory *dl_open(const char *path, DLInfo *info) {
         wcscat(dir->path, input);
     }
     free(input);
-    if (!metadata(dir->path, GetFileAttributesW(dir->path), info) || !info->directory || info->skipped) {
+    if (!metadata(dir->path, GetFileAttributesW(dir->path), info, scanning) || !info->directory || info->skipped) {
         dl_close(dir);
         return NULL;
     }
+    if (info->cloud && !read_cloud) return dir;
     dir->prefix = wcslen(dir->path);
     if (dir->path[dir->prefix - 1] != L'\\') dir->path[dir->prefix++] = L'\\';
     wcscpy(dir->path + dir->prefix, L"*");
@@ -140,6 +158,14 @@ DLDirectory *dl_open(const char *path, DLInfo *info) {
     }
     dir->first = 1;
     return dir;
+}
+
+DLDirectory *dl_open(const char *path, DLInfo *info) {
+    return open_dir(path, info, 0, 0);
+}
+
+DLDirectory *dl_scan_open(const char *path, DLInfo *info, int read_cloud) {
+    return open_dir(path, info, 1, read_cloud);
 }
 
 int dl_next(DLDirectory *dir, DLInfo *info, const char **name) {
@@ -154,7 +180,7 @@ int dl_next(DLDirectory *dir, DLInfo *info, const char **name) {
                                  sizeof(dir->name), NULL, NULL)) return 2;
         *name = dir->name;
         wcscpy(dir->path + dir->prefix, file);
-        return metadata(dir->path, dir->entry.dwFileAttributes, info) ? 1 : 2;
+        return metadata(dir->path, dir->entry.dwFileAttributes, info, dir->scanning) ? 1 : 2;
     }
 }
 

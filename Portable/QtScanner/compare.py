@@ -24,6 +24,37 @@ def compare(left, right):
             raise AssertionError(f"Different record {i}\n{str(a)[:550]}\n{str(b)[:550]}")
 
 
+def check_live(program, root):
+    with subprocess.Popen([program, "--serve", "--live", "--", str(root)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        # Stop is the only command allowed before ready. The helper must still
+        # answer outline requests for the unfinished scan.
+        out, err = process.communicate(b'stop\n{"op":"outline","token":15}\n{"op":"quit"}\n', timeout=20)
+        assert not process.returncode, err
+    lines = [json.loads(line) for line in out.splitlines()]
+    assert any(msg.get("summary", {}).get("incomplete") for msg in lines)
+    assert any(r["pending"] for msg in lines for r in msg.get("branches", []))
+    assert lines[-1] == {"event": "complete", "token": 15}
+
+    with subprocess.Popen([program, "--serve", "--live", "--cloud", "--", str(root)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        first = None
+        for line in process.stdout:
+            event = json.loads(line)
+            if event["event"] == "ready":
+                assert event["summary"]["includedCloud"] and not event["summary"]["incomplete"]
+                break
+            rows = event["progress"].get("branches")
+            if rows and first is None:
+                first = rows
+        out, err = process.communicate(b'{"op":"outline"}\n{"op":"quit"}\n', timeout=20)
+        assert not process.returncode and first and first[0]["parent"] == -1, err
+        final = [row for line in out.splitlines() for row in json.loads(line).get("branches", [])]
+        assert len(final) == 1083 and not any(row["pending"] for row in final)
+        for row in first:
+            assert final[row["id"]]["key"] == row["key"]
+
+
 def check(swift, qt, root):
     for i in range(1080):
         (root / f"group {i}").mkdir()
@@ -68,6 +99,23 @@ def check(swift, qt, root):
     compare(a, b)
     assert sum(len(row["files"]) for row in a if row["event"] == "files") == 525
     assert len(a[-2]["files"]) == 500 and a[-1]["event"] == "error"
+    requests = [{"op": "find", "query": "ＳＵＭＥ re", "token": 9},
+                {"op": "matches", "offset": index, "query": "bin ＡＲＣＨＩＶＥ",
+                 "logical": True, "hidden": False, "token": 10}]
+    a, b = [query(exe, requests) for exe in (swift, qt)]
+    compare(a, b)
+    assert a[-2]["rows"][0]["name"] == "Résumé"
+    assert a[-1]["count"] == 525 and a[-1]["files"][0]["size"] == 525
+    requests = [{"op": "files", "id": 0}, {"op": "matches", "query": ".dat", "offset": index}]
+    a, b = [query(exe, requests) for exe in (swift, qt)]
+    compare(a, b)
+    root_files = [row for msg in a if msg["event"] == "files" for row in msg["files"]]
+    links = [row for row in root_files if row["path"].endswith(".dat")]
+    assert len(links) == 2 and sum(row["counted"] for row in links) == 1
+    assert sum(row["allocated"] for row in root_files) == a[0]["summary"]["root"]["directAllocated"]
+    for exe in (swift, qt):
+        check_live(exe, root)
+    print("Verified live updates, stopping, partial results and multiword file and folder search.")
     print(f"Matched four file limits, {len(outline)} folders, paged files, Unicode search, "
           "hard links, ages, sizes and error handling.")
 

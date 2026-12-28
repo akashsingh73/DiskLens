@@ -27,7 +27,7 @@ Choose the archive matching `uname -m` (`x86_64` or `aarch64`). These builds tar
 Install the Qt 6 runtime, then run the following in the folder containing your archive.
 
 ```sh
-sudo apt install libqt6widgets6t64 qt6-qpa-plugins
+sudo apt install libqt6widgets6t64 libqt6pdf6 qt6-qpa-plugins
 tar -xzf "DiskLens-linux-$(uname -m).tar.gz"
 cd "DiskLens-linux-$(uname -m)"
 ./DiskLens
@@ -48,7 +48,7 @@ Install [Swift for Linux](https://www.swift.org/install/linux/) (tested with Swi
 On Ubuntu 24.04, install the remaining build dependencies and run the script.
 
 ```sh
-sudo apt install clang binutils cmake ninja-build qt6-base-dev qt6-qpa-plugins
+sudo apt install clang binutils cmake ninja-build qt6-base-dev qt6-pdf-dev qt6-qpa-plugins
 bash Portable/build-linux.sh
 ".build/dist/DiskLens-linux-$(uname -m)/DiskLens"
 ```
@@ -93,14 +93,16 @@ The source builds include the scanner and Qt dependencies collected by
 for MSVC builds and the Swift runtime for Swift builds. There is no installer or signing step.
 
 For the first native run, scan a small local folder, then check a directory containing a hard link,
-a junction and a cloud-only placeholder. The hard link should count once. The junction and placeholder
-should be skipped. Check Stop and Rescan before trying a whole drive.
+a junction and a cloud-only folder. The hard link should count once and the junction should be
+skipped. With **Settings → Scanning → Skip until Read Now**, check that a Windows Cloud Files
+folder stays deferred until requested. Check Stop, Rescan and restore from the Recycle Bin on a
+disposable local folder before trying a whole drive.
 
 ### Compare scanners
 
 After a Linux Swift build, you can run both implementations on the same disposable dataset.
 The comparison checks summary totals, hard links, age groups, extension totals, the complete
-folder outline, file paging, search, file identities and error responses. The test uses Python 3.
+folder outline, live updates, cancellation, partial results, file paging, multiword search, file identities and error responses. The test uses Python 3.
 
 ```sh
 cmake -S Portable/Desktop -B .build/qt-only -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -114,32 +116,46 @@ python3 Portable/QtScanner/compare.py .build/release/disklens-scan .build/qt-onl
 Use **Scan** (`Ctrl+O`), drop a folder into the window or pass a directory on the command line.
 Open a second window with `Ctrl+N` or a new instance with `Ctrl+Alt+N`. Scan Home with `Ctrl+Shift+H`, rescan with
 `Ctrl+R` and stop with `Ctrl+.`. The left pane shows volume space, scan totals, size modes and
-the expandable tree. Drag the divider to resize it. Select a folder, click a path segment or use
+the expandable tree. During a scan you can follow the current path and elapsed time, expand the tree
+and explore the maps. Stop keeps the partial results once the tree is visible. Partial scans are
+excluded from history and removal actions are disabled. A rescan of a known folder uses the last
+size to estimate progress.
+
+Drag the divider to resize it. Select a folder, click a path segment or use
 `Alt+Left`, `Alt+Right` and `Alt+Up` to navigate. Use `Ctrl+Shift+Up` to return to the scan root.
 
 | Shortcut | View | What to try |
 | --- | --- | --- |
-| Ctrl+1 | Details | Sort files and folders or right-click a column heading to hide it |
+| Ctrl+1 | Details | Sort or resize columns. Right-click a header to hide or reset columns |
 | Ctrl+2 | Treemap | Double-click a nested tile to open it |
-| Ctrl+3 | Chart | Switch between Pie and Bar |
+| Ctrl+3 | Chart | Switch between Pie and Bar. Click a slice or legend row to open it |
 | Ctrl+4 | File Types | Click a ring segment or group to filter extensions |
 | Ctrl+5 | Top Files | Double-click to locate a file in Details |
 | Ctrl+6 | Ages | Check the space occupied by files last changed over a year ago |
-| Ctrl+7 | History | Compare a rescan with the previous folder snapshot |
+| Ctrl+7 | History | Compare with an earlier scan of this folder or a parent folder |
 | Ctrl+8 | Suggestions | Review caches, builds and downloads before taking action |
 
 `Ctrl+F` searches the scan for folder and file names and keeps up to 500 large matches.
-Use the arrow keys and Enter to open a result. Press Escape
-to leave search. Use `Ctrl+,` to change appearance, units, tree and treemap options or Top Files limits.
+Enter words in any order. Matching ignores case, accents and full-width forms. Folders and Top Files
+appear first while the scanner looks for other files. Use the arrow keys and Enter to open a result.
+Escape closes the panel and preserves the query. Use `Ctrl+,` to change appearance, units, tree and treemap options or Top Files limits.
 `Ctrl+Shift+.` toggles hidden entries without changing the scan totals.
 
 ### File actions
 
-Right-click a file or folder to reveal it, open it or copy its path. Space shows a preview for supported
-images and text, or basic details for other items. Select multiple rows with Ctrl or Shift.
+Right-click a file or folder to reveal it, open it or copy its path. Use Ctrl or Shift for multiple rows,
+Ctrl+Shift+C to copy paths, and Ctrl+Enter to reveal an item. On Linux, reveal uses the desktop file
+manager and falls back to opening the containing folder. Space previews folders, common images
+and UTF-8 text. Linux packages also include paged PDF previews through Qt PDF. The Windows ZIP
+can display cached Windows thumbnails. Unsupported formats still show file details.
+
+Suggestions groups caches and developer dependencies by kind. Review individual paths or move a
+group of project dependencies after confirmation. **Move Contents** preserves the cache folder.
+Open the system Trash or Recycle Bin to review and empty it.
 
 - **Delete** asks before moving the selection to the system Trash or Recycle Bin. The scan refreshes
-  after the operation. Use the Undo button or `Ctrl+Z` to restore verified moves, most recent first.
+  in the background, preserving the current view and navigation without recording another scan.
+  Use the Undo button or `Ctrl+Z` to restore verified moves, most recent first.
   If the OS does not report a usable trash location or a stable identity, restore through the system
   Trash or Recycle Bin. There is no automatic fallback to permanent deletion.
 - **Shift+Delete** asks for explicit confirmation before permanent removal. This cannot be undone.
@@ -148,13 +164,10 @@ images and text, or basic details for other items. Select multiple rows with Ctr
 
 The UI starts the adjacent `disklens-scan` process and uses local standard input and output for queries.
 There is no service to install. Recent paths, preferences, scan totals and limited snapshots are stored
-in the local user's settings. Use Settings → General → Clear Scan History to remove them. DiskLens keeps
-up to 16 scan roots, 60 totals per root and a comparison snapshot of up to 512 folders in the first
-four levels. History compares rescans of the same root.
-
-The preview shows the largest top-level branches while the scan runs. Full navigation is available
-when it finishes. Cloud-only entries are skipped. Background cloud fetching, OS-specific cleanup
-suggestions and every native macOS preview format are outside this preview.
+in the local user's settings. Use Settings → Sizes → Clear Scan History to remove them. DiskLens keeps
+up to 16 scan roots, 60 totals per root and complete sibling lists covering up to 2,000 entries in the
+first four levels. History compares with the newest snapshot containing the selected folder. Changes
+include renames, removed folders and the files stored directly in a folder.
 
 ### Command line
 
@@ -175,11 +188,17 @@ The JSON report includes root totals, largest files, types, ages and incomplete-
   smaller allocation. The desktop displays decimal units. Shared blocks, compression and filesystem
   metadata can make these figures differ from free space recovered by deleting a file.
 - Hard links count once per scan, in the first folder where that file is encountered.
+  Details and Search mark extra links as counted elsewhere and assign them zero on-disk bytes.
   Hidden files count too. Direct files and directory storage appear separately from child folders.
 - Linux counts symbolic links themselves without walking their targets. The scanner stays on the
   selected device and also checks mount IDs when the kernel supplies them.
-- Windows uses wide paths and file IDs. It skips reparse points, offline files and entries flagged
-  for recall. Use a local folder to avoid network filesystem access.
+- Windows uses wide paths and file IDs. The scanner recognizes Windows Cloud Files tags and defers
+  directory listings until local results are ready. The desktop then reads them in the background by
+  default. Choose **Skip until Read Now** in Scanning to defer this step. Stop retains the local
+  results. The command-line scanner only includes these directories with the optional `--cloud`
+  flag. Listing a cloud folder can contact its provider. The scanner requests metadata only.
+- Junctions, other reparse tags and unsupported offline entries remain excluded. File actions reject
+  reparse points. Linux uses the mounted filesystem's normal metadata and mount boundaries.
 - The summary reports skipped entries, unreadable folders and metadata failures, including
   filenames that cannot be represented as UTF-8. A partial result can understate disk usage.
 

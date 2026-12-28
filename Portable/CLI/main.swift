@@ -5,7 +5,7 @@ import ucrt
 #endif
 
 private let usage = """
-Usage: disklens-scan [--json | --serve] [--top 0...2000] [--] FOLDER
+Usage: disklens-scan [--json | --serve] [--cloud] [--top 0...2000] [--] FOLDER
 Scans a folder without changing files. --json prints a machine-readable report.
 --serve keeps the scan in memory for local queries on standard input.
 """
@@ -19,6 +19,7 @@ private struct Request: Decodable {
     let op: String
     let id, offset, limit, token: Int?
     let query: String?
+    let logical, hidden: Bool?
 }
 
 private struct Message: Encodable {
@@ -29,7 +30,7 @@ private struct Message: Encodable {
     var rows: [Folder]?
     var branches: [Branch]?
     var files: [LargeFile]?
-    var next: Int?
+    var next, count: Int?
     var error: String?
     var token: Int?
 }
@@ -63,8 +64,9 @@ private func reply(_ request: Request, from scan: DiskScan) throws -> Message {
                        error: complete ? nil : "Could not read all files. Rescan to update this folder.")
     case "matches":
         guard let text = request.query, !text.isEmpty else { break }
-        let result = scan.fileMatches(text, startingAt: request.offset ?? 0)
-        return Message(event: "matches", files: result.files, next: result.next)
+        let result = scan.fileMatches(text, startingAt: request.offset ?? 0,
+                                      logical: request.logical ?? false, hidden: request.hidden ?? true)
+        return Message(event: "matches", files: result.files, next: result.next, count: result.count)
     case "list":
         let id = request.id ?? 0
         let offset = request.offset ?? 0
@@ -82,7 +84,7 @@ private func run() throws {
     var args = CommandLine.arguments.dropFirst()
     var path: String?
     var mode = "", top = 100
-    var options = true
+    var options = true, live = false, cloud = false
     while let arg = args.popFirst() {
         if options && arg == "--" { options = false; continue }
         if options && arg.hasPrefix("-") {
@@ -91,6 +93,8 @@ private func run() throws {
             case "--serve", "--json":
                 guard mode.isEmpty else { fail(usage, code: 2) }
                 mode = arg
+            case "--live": live = true
+            case "--cloud": cloud = true
             case "--top":
                 guard let n = args.popFirst().flatMap(Int.init), (0...2000).contains(n) else { fail(usage, code: 2) }
                 top = n
@@ -103,7 +107,7 @@ private func run() throws {
     }
     guard let path else { fail(usage, code: 2) }
     var last = Date.distantPast
-    let scan = try DiskScan.scan(path, top: top) { update in
+    let scan = try DiskScan.scan(path, top: top, live: live && mode == "--serve", readCloud: cloud) { update in
         if mode == "--serve" && (update.branches != nil || Date().timeIntervalSince(last) >= 0.15) {
             last = Date()
             do { try send(Message(event: "progress", progress: update)) } catch { return false }
@@ -117,6 +121,7 @@ private func run() throws {
     case "--serve":
         try send(Message(event: "ready", summary: report))
         while let line = readLine() {
+            if line == "stop" { continue }
             guard let request = try? JSONDecoder().decode(Request.self, from: Data(line.utf8)) else {
                 try send(Message(event: "error", error: "Invalid request."))
                 continue

@@ -1,4 +1,5 @@
 #include "Window.h"
+#include <queue>
 
 namespace {
 QString recordKey(QString path) {
@@ -34,6 +35,9 @@ void Window::forget() {
     s.remove("recent");
     s.remove("scans");
     history = {};
+    baseline = {};
+    baseRoot.clear();
+    baseTime = 0;
     changes.clear();
     deltas.clear();
     refreshRecent();
@@ -43,19 +47,77 @@ void Window::forget() {
     }
 }
 
+qint64 Window::previousSize(const QString &path) const {
+    const auto entries = QJsonDocument::fromJson(QSettings().value(recordKey(path)).toByteArray())
+                             .object()["history"]
+                             .toArray();
+    return entries.isEmpty() ? 0 : entries.last().toObject()["allocated"].toInteger();
+}
+
+// Only store complete sibling lists. Otherwise an item omitted at the
+// snapshot boundary would look like a new folder on the next scan.
+QJsonObject Window::snapshot() const {
+    struct Candidate {
+        int id, depth;
+        QString path;
+    };
+    auto less = [this](const Candidate &a, const Candidate &b) {
+        auto x = model.nodes[a.id].allocated, y = model.nodes[b.id].allocated;
+        if (x != y) return x < y;
+        return a.depth == b.depth ? a.path > b.path : a.depth > b.depth;
+    };
+    std::priority_queue<Candidate, std::vector<Candidate>, decltype(less)> queue(less);
+    queue.push({0, 0, rootPath});
+    QJsonObject saved;
+    int budget = 2000;
+    while (!queue.empty()) {
+        const auto current = queue.top();
+        queue.pop();
+        const auto &n = model.nodes[current.id];
+        if (n.children.size() > budget || n.pending || n.cloud) continue;
+        int below = 0;
+        QJsonObject children;
+        for (int id : n.children) {
+            const auto &b = model.nodes[id];
+            below += b.unreadable;
+            if (b.pending || b.cloud) continue;
+            children[b.name] = QJsonObject{{"key", b.key}, {"bytes", b.allocated}};
+            if (current.depth + 1 < 4) queue.push({id, current.depth + 1, model.path(id)});
+        }
+        if (n.unreadable > below) continue;
+        budget -= int(children.size());
+        saved[current.path] =
+            QJsonObject{{"bytes", n.allocated}, {"direct", n.directAllocated}, {"children", children}};
+    }
+    return saved;
+}
+
 void Window::remember() {
     QSettings s;
     auto paths = s.value("recent").toStringList();
-    paths.removeAll(rootPath);
-    paths.prepend(rootPath);
-    while (paths.size() > 16)
-        s.remove(recordKey(paths.takeLast()));
-    s.setValue("recent", paths);
-    const auto key = recordKey(rootPath);
-    auto previous = QJsonDocument::fromJson(s.value(key).toByteArray()).object();
+    auto key = recordKey(rootPath);
+    history = QJsonDocument::fromJson(s.value(key).toByteArray()).object()["history"].toArray();
+    // The newest matching snapshot can come from scanning a parent folder.
+    for (const auto &ancestor : std::as_const(paths)) {
+        if (ancestor != rootPath && !rootPath.startsWith(ancestor + (ancestor.endsWith('/') ? "" : "/")))
+            continue;
+        auto saved = QJsonDocument::fromJson(s.value(recordKey(ancestor)).toByteArray()).object();
+        auto opened = saved["opened"].toObject();
+        auto items = saved["history"].toArray();
+        if (items.isEmpty()) continue;
+        auto last = items.last().toObject();
+        if (!opened.contains(rootPath)) {
+            if (ancestor != rootPath) continue;
+            // Older versions saved a truncated list. Only compare the total.
+            opened[rootPath] = QJsonObject{{"bytes", last["allocated"]}};
+        }
+        baseline = opened;
+        baseRoot = ancestor;
+        baseTime = last["time"].toInteger();
+        break;
+    }
+    recordChanges();
     const auto &root = model.nodes.first();
-    history = previous["history"].toArray();
-    if (!history.isEmpty()) deltas[0] = root.allocated - history.last().toObject()["allocated"].toInteger();
     history.append(QJsonObject{{"time", QDateTime::currentSecsSinceEpoch()},
                                {"allocated", root.allocated},
                                {"size", root.size},
@@ -63,69 +125,99 @@ void Window::remember() {
                                {"folders", root.folders}});
     while (history.size() > 60)
         history.removeFirst();
-    QJsonArray snapshot;
-    QList<int> ids;
-    for (int i = 1; i < model.nodes.size(); ++i) {
-        int depth = 0;
-        for (int j = i; j > 0 && depth <= 4; j = model.nodes[j].parent)
-            ++depth;
-        if (depth > 4) break; // Scanner records arrive breadth first.
-        ids.append(i);
-    }
-    std::partial_sort(ids.begin(), ids.begin() + qMin(512, int(ids.size())), ids.end(),
-                      [this](int a, int b) { return model.nodes[a].allocated > model.nodes[b].allocated; });
-    if (ids.size() > 512) ids.resize(512);
-    for (int i : std::as_const(ids)) {
-        const auto &b = model.nodes[i];
-        snapshot.append(QJsonObject{{"path", model.path(i)}, {"bytes", b.allocated}, {"key", b.key}});
-    }
-    if (history.size() > 1) recordChanges(previous["snapshot"].toArray());
-    auto data = QJsonDocument(QJsonObject{{"snapshot", snapshot}, {"history", history}})
-                    .toJson(QJsonDocument::Compact);
-    s.setValue(key, data);
+    paths.removeAll(rootPath);
+    paths.prepend(rootPath);
+    while (paths.size() > 16)
+        s.remove(recordKey(paths.takeLast()));
+    s.setValue("recent", paths);
+    s.setValue(key, QJsonDocument(QJsonObject{{"opened", snapshot()}, {"history", history}})
+                        .toJson(QJsonDocument::Compact));
 }
-
-void Window::recordChanges(const QJsonArray &previous) {
-    QHash<QString, QJsonObject> old;
-    QHash<QString, QString> keys;
-    for (auto value : previous) {
-        auto record = value.toObject();
-        auto path = record["path"].toString();
-        old.insert(path, record);
-        keys.insert(record["key"].toString(), path);
-    }
-    for (int i = 1; i < model.nodes.size(); ++i) {
-        int depth = 0;
-        for (int j = i; j > 0 && depth <= 4; j = model.nodes[j].parent)
-            ++depth;
-        if (depth > 4) break;
-        auto r = folderRow(i);
-        QString path = old.contains(r.path) ? r.path : keys.value(r.key);
-        if (!old.contains(path) && previous.size() >= 512) continue;
-        if (old.contains(path)) {
-            auto before = old.take(path);
-            r.change = r.allocated - before["bytes"].toInteger();
-            if (path != r.path)
-                r.note = "Renamed from " + native(path);
-            else if (!*r.change)
-                continue;
-            else
-                r.note = *r.change > 0 ? "Grew" : "Shrank";
-        } else {
-            r.note = "New folder";
-            r.change = r.allocated;
+void Window::recordChanges() {
+    deltas.clear();
+    changes.clear();
+    if (!baseline.contains(rootPath)) return;
+    deltas[0] = model.nodes.first().allocated - baseline.value(rootPath).toObject()["bytes"].toInteger();
+    // Walk just the parents the baseline actually opened. Skip branches
+    // missing on either side so a removed subtree contributes one row.
+    QList<int> parents{0};
+    while (!parents.isEmpty()) {
+        int id = parents.takeFirst();
+        const auto &n = model.nodes[id];
+        auto path = model.path(id);
+        auto record = baseline.value(path).toObject();
+        if (!record.contains("children") || n.pending || n.cloud) continue;
+        int unreadable = 0;
+        for (int c : n.children)
+            unreadable += model.nodes[c].unreadable;
+        if (n.unreadable > unreadable) continue;
+        auto old = record["children"].toObject();
+        qint64 direct = n.directAllocated - record["direct"].toInteger();
+        if (direct && (!id || !n.children.isEmpty() || !old.isEmpty())) {
+            auto r = folderRow(looseId(id));
+            r.change = direct;
+            r.note = direct > 0 ? "Grew" : "Shrank";
+            changes.append(r);
         }
-        deltas[i] = *r.change;
-        changes.append(r);
-    }
-    for (auto before : std::as_const(old)) {
-        Row r;
-        r.path = before["path"].toString();
-        r.name = r.path.section('/', -1);
-        r.change = -before["bytes"].toInteger();
-        r.note = "No longer in scan";
-        changes.append(r);
+        QHash<QString, QString> previousNames;
+        for (auto it = old.constBegin(); it != old.constEnd(); ++it)
+            previousNames.insert(it.value().toObject()["key"].toString(), it.key());
+        for (int c : n.children) {
+            const auto &b = model.nodes[c];
+            if (b.pending || b.cloud) {
+                old.remove(b.name);
+                continue;
+            }
+            auto r = folderRow(c);
+            QString name = old.contains(r.name) ? r.name : previousNames.value(b.key);
+            if (old.contains(name)) {
+                auto before = old.take(name).toObject();
+                r.change = r.allocated - before["bytes"].toInteger();
+                deltas[c] = *r.change;
+                if (name != r.name)
+                    r.note = "Renamed from " + name;
+                else {
+                    if (baseline.contains(r.path)) parents.append(c);
+                    if (!*r.change) continue;
+                    r.note = *r.change > 0 ? "Grew" : "Shrank";
+                }
+            } else {
+                r.note = "New folder";
+                r.change = r.allocated;
+                deltas[c] = r.allocated;
+                if (!r.allocated) continue;
+            }
+            changes.append(r);
+        }
+        for (auto it = old.constBegin(); it != old.constEnd(); ++it) {
+            Row r;
+            r.name = it.key();
+            r.path = QDir(path).filePath(r.name);
+            r.change = -it.value().toObject()["bytes"].toInteger();
+            if (!*r.change) continue;
+            r.note = "No longer in scan";
+            changes.append(r);
+        }
     }
     std::stable_sort(changes.begin(), changes.end(),
                      [](const Row &a, const Row &b) { return std::abs(*a.change) > std::abs(*b.change); });
+}
+
+// Completing a deferred read updates this scan, never another window's scan.
+void Window::updateSnapshot() {
+    if (history.isEmpty()) return;
+    QSettings prefs;
+    const auto key = recordKey(rootPath);
+    auto saved = QJsonDocument::fromJson(prefs.value(key).toByteArray()).object();
+    if (saved["history"].toArray() != history) return;
+    const auto &r = model.nodes.first();
+    auto last = history.last().toObject();
+    last["allocated"] = r.allocated;
+    last["size"] = r.size;
+    last["files"] = r.files;
+    last["folders"] = r.folders;
+    history[history.size() - 1] = last;
+    saved["history"] = history;
+    saved["opened"] = snapshot();
+    prefs.setValue(key, QJsonDocument(saved).toJson(QJsonDocument::Compact));
 }

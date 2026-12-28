@@ -3,7 +3,7 @@
 void Window::preferences() {
     QDialog dialog(this);
     dialog.setWindowTitle("DiskLens Settings");
-    dialog.setMinimumWidth(460);
+    dialog.setMinimumSize(560, 420);
     QVBoxLayout layout(&dialog);
     auto *pages = new QTabWidget;
     layout.addWidget(pages);
@@ -36,18 +36,71 @@ void Window::preferences() {
         form->addRow(c);
         return c;
     };
-    auto *general = page("General");
+    auto *general = page("Sizes");
+    auto *mode = combo(general, "Show", {"On Disk", "Size", "Files", "% of Parent"}, pref.mode);
+    auto *unitChoice = combo(general, "Unit", {"Auto", "B", "KB", "MB", "GB", "TB", "PB"}, pref.unit);
     auto *appearance = combo(general, "Appearance", {"System", "Light", "Dark"}, pref.appearance);
     auto *base = combo(general, "Units", {"Decimal (KB, MB, GB)", "Binary (KiB, MiB, GiB)"}, pref.binary);
     auto *places = number(general, "Decimal places", pref.decimals, 0, 3);
+    auto *example = new QLabel;
+    example->setObjectName("muted");
+    general->addRow("Example", example);
+    auto refresh = [&] {
+        QSignalBlocker block(unitChoice);
+        Prefs p = pref;
+        p.binary = base->currentIndex() == 1;
+        p.decimals = places->value();
+        p.unit = unitChoice->currentIndex();
+        const QStringList iec{"Auto", "B", "KiB", "MiB", "GiB", "TiB", "PiB"};
+        for (int i = 2; i < iec.size(); ++i)
+            unitChoice->setItemText(i, p.binary ? iec[i] : QString(iec[i]).remove('i'));
+        example->setText(p.bytes(1234567890));
+    };
+    connect(unitChoice, &QComboBox::currentIndexChanged, &dialog, refresh);
+    connect(base, &QComboBox::currentIndexChanged, &dialog, refresh);
+    connect(places, &QSpinBox::valueChanged, &dialog, refresh);
+    refresh();
     auto *clear = new QPushButton("Clear Scan History…");
     general->addRow(clear);
     connect(clear, &QPushButton::clicked, this, &Window::forget);
-    auto *folders = page("Folder Tree");
+    auto *folders = page("Tree");
     auto *bars = check(folders, "Show size bars", pref.bars);
     auto *scale = combo(folders, "Scale bars to", {"Whole scan", "Parent folder"}, pref.parentScale);
+    auto startColor = pref.barStart, endColor = pref.barEnd;
+    auto *colorsRow = new QHBoxLayout;
+    auto *left = new QPushButton("Left"), *right = new QPushButton("Right"),
+         *reset = new QPushButton("Reset bar colors");
+    colorsRow->addWidget(left);
+    colorsRow->addWidget(right);
+    colorsRow->addWidget(reset);
+    folders->addRow("Bar color", colorsRow);
+    auto paint = [&] {
+        for (auto *b : {left, right}) {
+            QPixmap sample(28, 14);
+            sample.fill(b == left ? startColor : endColor);
+            b->setIcon(QIcon(sample));
+            b->setIconSize(sample.size());
+        }
+    };
+    for (auto *b : {left, right})
+        connect(b, &QPushButton::clicked, &dialog, [&, b] {
+            auto &color = b == left ? startColor : endColor;
+            auto chosen = QColorDialog::getColor(color, &dialog, "Bar color", QColorDialog::ShowAlphaChannel);
+            if (chosen.isValid()) {
+                color = chosen;
+                paint();
+            }
+        });
+    connect(reset, &QPushButton::clicked, &dialog, [&] {
+        startColor = QColor("#7dbbff");
+        endColor = QColor("#3478f6");
+        paint();
+    });
+    paint();
     auto *bold = number(folders, "Bold above", pref.bold, 0, 100, " %");
+    bold->setSpecialValueText("Never");
     auto *small = number(folders, "Hide folders smaller than", pref.hideMB, 0, 1000000, " MB");
+    small->setSpecialValueText("Show everything");
     auto *hidden = check(folders, "Show hidden files and folders", pref.hidden);
     auto *loose = check(folders, "Show a [Files] entry for loose files", pref.loose);
     auto *byName = check(folders, "Sort by name instead of size", pref.byName);
@@ -59,8 +112,17 @@ void Window::preferences() {
     auto *scans = page("Scanning");
     auto *limit = number(scans, "Largest files to list", pref.limit, 10, 2000);
     limit->setSingleStep(10);
-    auto *info = new QLabel("Changes apply to the next scan. DiskLens counts hard links once and stays on "
-                            "one volume. Offline entries and Windows reparse points are skipped.");
+#ifdef Q_OS_WIN
+    auto *cloud = combo(scans, "Cloud-only folders", {"Read after local files", "Skip until Read Now"},
+                        pref.readCloud ? 0 : 1);
+    auto *notice = new QLabel("Reading a folder may contact its sync provider. DiskLens requests directory "
+                              "listings, never file contents.");
+    notice->setWordWrap(true);
+    scans->addRow(notice);
+#endif
+    auto *info = new QLabel("Changes apply to the next scan. On Disk reports allocated space, which can "
+                            "differ from logical size for sparse or compressed files. Hard links count once. "
+                            "Scans stay on one volume and never follow symbolic links or junctions.");
     info->setWordWrap(true);
     scans->addRow(info);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -68,6 +130,13 @@ void Window::preferences() {
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout.addWidget(buttons);
     if (dialog.exec() != QDialog::Accepted) return;
+    pref.mode = mode->currentIndex();
+    pref.unit = unitChoice->currentIndex();
+    pref.barStart = startColor;
+    pref.barEnd = endColor;
+#ifdef Q_OS_WIN
+    pref.readCloud = cloud->currentIndex() == 0;
+#endif
     pref.appearance = appearance->currentIndex();
     pref.binary = base->currentIndex();
     pref.decimals = places->value();

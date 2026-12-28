@@ -38,10 +38,11 @@ public struct ProgressUpdate: Encodable {
 }
 
 public struct LiveBranch: Encodable {
-    let name: String
-    var allocated: Int64 = 0
-    var size: Int64 = 0
-    var files: Int = 0
+    let id, parent: Int
+    let name, key: String
+    let directAllocated, directSize, directoryBytes, modified: Int64
+    let directFiles, unreadable: Int
+    let hidden, pending, cloud: Bool
 }
 
 /// A compact record for the desktop outline. Children use the preceding
@@ -50,7 +51,7 @@ public struct Branch: Encodable {
     public let name, key: String
     public let parent, files, folders, directFiles, unreadable: Int
     public let size, allocated, directSize, directAllocated, modified: Int64
-    public let hidden: Bool
+    public let hidden, pending, cloud: Bool
 }
 
 public struct Folder: Encodable {
@@ -68,6 +69,8 @@ public struct Summary: Encodable {
     public let topFiles: [LargeFile]
     public let types, ages: [Group]
     public let duplicateLinks, skipped, metadataErrors: Int
+    public let incomplete, includedCloud: Bool
+    public let cloudFolders: Int
 }
 
 public struct Group: Encodable {
@@ -90,12 +93,14 @@ public struct LargeFile: Encodable {
     public let modified: Int64
     public let hidden: Bool
     public let key: String
+    public let counted: Bool
 
-    init(_ info: DLInfo, name: String, in folder: String, parent: Int) {
+    init(_ info: DLInfo, name: String, in folder: String, parent: Int, counted: Bool = true) {
         path = folder + (folder.hasSuffix("/") ? "" : "/") + name
         self.parent = parent
         size = info.size
-        allocated = info.allocated
+        self.counted = counted
+        allocated = counted ? info.allocated : 0
         modified = info.modified
         hidden = info.hidden != 0
         key = FileKey(info).label
@@ -150,29 +155,35 @@ public final class DiskScan {
     private static let ageLimits: [Int64] = [7, 30, 91, 182, 365, 730, 1826]
     private var ages = ["Last 7 days", "1–4 weeks", "1–3 months", "3–6 months", "6–12 months",
                         "1–2 years", "2–5 years", "Over 5 years"].map { Group(name: $0) }
+    // Retain only duplicate names. Reopening a directory can return its
+    // entries in a different order. Match both name and identity.
+    private var duplicateNames: [Int: [Data: FileKey]] = [:]
     private var duplicateLinks = 0
+    private var incomplete = false
+    private var readCloud = false
     private var skipped = 0
     private var metadataErrors = 0
 
     private init(top: Int) { largest = Largest(limit: top) }
 
-    public static func scan(_ path: String, top: Int = 100,
+    public static func scan(_ path: String, top: Int = 100, live: Bool = false, readCloud: Bool = false,
                             progress: (ProgressUpdate) -> Bool = { _ in true }) throws -> DiskScan {
         guard (0...2000).contains(top) else { throw ScanError.invalidLimit }
         guard !path.utf8.contains(0), let absolute = dl_absolute(path) else { throw ScanError.invalidRoot }
         defer { dl_free(absolute) }
         let scan = DiskScan(top: top)
-        try scan.walk(String(cString: absolute), progress: progress)
+        scan.readCloud = readCloud
+        try scan.walk(String(cString: absolute), live: live, progress: progress)
         return scan
     }
 
-    private func walk(_ rootPath: String, progress: (ProgressUpdate) -> Bool) throws {
+    private func walk(_ rootPath: String, live: Bool, progress: (ProgressUpdate) -> Bool) throws {
         let root = Node(name: rootPath.split(separator: "/").last.map(String.init) ?? rootPath, parent: nil)
         root.rootPath = rootPath
+        root.pending = true
         nodes = [root]
         ids[root.id] = 0
-        var branches = [LiveBranch(name: "[Files]")]
-        var ancestor = [0]
+        var sent = 0, updated = 0
         var lastPreview = Date()
         var reading = rootPath
         var links = Set<FileKey>()
@@ -180,12 +191,28 @@ public final class DiskScan {
         var files = 0, entries = 0
         var bytes: Int64 = 0
         let now = Int64(Date().timeIntervalSince1970)
-        func report() throws {
-            let showPreview = Date().timeIntervalSince(lastPreview) >= 0.35
-            if showPreview { lastPreview = Date() }
-            let preview = showPreview ? Array(branches.sorted { $0.allocated > $1.allocated }.prefix(100)) : nil
+        // Send new folders once, then the direct counts of folders we have
+        // actually visited. The UI rolls up ancestors without another walk.
+        func report(_ through: Int, force: Bool = false) throws {
+            let preview = live && (force || Date().timeIntervalSince(lastPreview) >= 0.30)
+            var changes: [LiveBranch] = []
+            if preview {
+                lastPreview = Date()
+                func append(_ i: Int) {
+                    let n = nodes[i]
+                    changes.append(LiveBranch(id: i, parent: n.parent.flatMap { ids[$0.id] } ?? -1,
+                        name: n.name, key: expected[i].label, directAllocated: n.ownAllocated,
+                        directSize: n.ownSize, directoryBytes: n.folderAllocated, modified: n.ownNewest,
+                        directFiles: n.ownFileCount, unreadable: n.unreadable ? 1 : 0,
+                        hidden: n.hidden, pending: n.pending, cloud: n.cloudOnly))
+                }
+                for i in updated..<min(sent, through + 1) { append(i) }
+                for i in sent..<nodes.count { append(i) }
+                sent = nodes.count
+                updated = max(0, through)
+            }
             if !progress(ProgressUpdate(files: files, folders: nodes.count - 1, allocated: bytes,
-                                        reading: reading, branches: preview)) {
+                                        reading: reading, branches: preview ? changes : nil)) {
                 throw ScanError.cancelled
             }
         }
@@ -198,26 +225,30 @@ public final class DiskScan {
             let path = folder.path
             reading = path
             let id = index
-            let branch = ancestor[id]
+            if live && id > 0 && dl_stop_requested() != 0 { incomplete = true; break }
             index += 1
+            if folder.cloudOnly { continue }
             var current = DLInfo()
-            guard let cursor = dl_open(path, &current) else {
+            guard let cursor = dl_scan_open(path, &current, readCloud ? 1 : 0) else {
                 if id == 0 { throw ScanError.invalidRoot }
                 folder.unreadable = true
+                folder.pending = false
                 continue
             }
             defer { dl_close(cursor) }
             if id == 0 {
                 visited.insert(FileKey(current))
                 expected.append(FileKey(current))
-                try report()
+                try report(0)
             } else if FileKey(current) != expected[id] {
                 folder.unreadable = true
+                folder.pending = false
                 continue
             }
+            folder.cloudOnly = current.cloud != 0 && !readCloud
             folder.folderAllocated = current.allocated
             bytes += current.allocated
-            if id > 0 { branches[branch].allocated += current.allocated }
+
             while true {
                 var info = DLInfo()
                 var raw: UnsafePointer<CChar>?
@@ -225,7 +256,10 @@ public final class DiskScan {
                 if status == 0 { break }
                 if status < 0 { folder.unreadable = true; break }
                 entries += 1
-                if entries.isMultiple(of: 1024) { try report() }
+                if entries.isMultiple(of: 512) {
+                    if live && dl_stop_requested() != 0 { incomplete = true; break }
+                    try report(id)
+                }
                 guard status == 1, let raw, let name = String(validatingCString: raw) else {
                     metadataErrors += 1
                     continue
@@ -239,19 +273,16 @@ public final class DiskScan {
                     guard visited.insert(key).inserted else { skipped += 1; continue }
                     let child = Node(name: name, parent: folder)
                     child.hidden = info.hidden != 0
+                    child.cloudOnly = info.cloud != 0 && !readCloud
+                    child.pending = !child.cloudOnly
                     folder.children.append(child)
                     ids[child.id] = nodes.count
                     nodes.append(child)
                     expected.append(key)
-                    if id == 0 {
-                        ancestor.append(branches.count)
-                        branches.append(LiveBranch(name: name))
-                    } else {
-                        ancestor.append(branch)
-                    }
                     continue
                 }
                 if info.links > 1 && !links.insert(key).inserted {
+                    duplicateNames[id, default: [:]][Data(name.utf8)] = key
                     folder.noteUncountedLink(key)
                     duplicateLinks += 1
                     continue
@@ -262,9 +293,6 @@ public final class DiskScan {
                 folder.ownNewest = max(folder.ownNewest, info.modified)
                 files += 1
                 bytes += info.allocated
-                branches[branch].files += 1
-                branches[branch].allocated += info.allocated
-                branches[branch].size += info.size
                 largest.consider(info, name: name, in: path, parent: id)
                 let kind = info.symlink != 0 ? "Symbolic link" : Self.fileType(name)
                 types[kind, default: Group(name: kind)].add(info)
@@ -272,9 +300,12 @@ public final class DiskScan {
                 let band = Self.ageLimits.firstIndex { days < $0 } ?? Self.ageLimits.count
                 ages[band].add(info)
             }
+            if incomplete { break }
+            folder.pending = false
+            if live && (id == 0 || id.isMultiple(of: 32)) { try report(id, force: id == 0) }
         }
         for node in nodes.reversed() { node.finalize() }
-        try report()
+        try report(max(0, index - 1))
     }
 
     private static func fileType(_ name: String) -> String {
@@ -295,7 +326,8 @@ public final class DiskScan {
         Summary(root: describe(nodes[0]), topFiles: largest.heap.sorted { Largest.precedes($1, $0) },
                 types: types.values.sorted {
                     $0.allocated == $1.allocated ? $0.name < $1.name : $0.allocated > $1.allocated
-                }, ages: ages, duplicateLinks: duplicateLinks, skipped: skipped, metadataErrors: metadataErrors)
+                }, ages: ages, duplicateLinks: duplicateLinks, skipped: skipped, metadataErrors: metadataErrors,
+                incomplete: incomplete, includedCloud: readCloud, cloudFolders: nodes.lazy.filter(\.cloudOnly).count)
     }
 
     public func folder(_ id: Int) -> Folder? {
@@ -312,7 +344,17 @@ public final class DiskScan {
                           files: n.fileCount, folders: n.folderCount, directFiles: n.ownFileCount,
                           unreadable: n.unreadableCount, size: n.size, allocated: n.allocated,
                           directSize: n.ownSize, directAllocated: n.ownAllocated,
-                          modified: n.newest, hidden: n.hidden)
+                          modified: n.newest, hidden: n.hidden, pending: n.pending, cloud: n.cloudOnly)
+        }
+    }
+
+    private static func terms(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
+    private static func matches(_ name: String, _ words: [String]) -> Bool {
+        words.allSatisfy {
+            name.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil
         }
     }
 
@@ -321,13 +363,14 @@ public final class DiskScan {
     @discardableResult
     public func visitFiles(in id: Int, matching query: String = "",
                            _ visit: (LargeFile) throws -> Void) rethrows -> Bool {
-        guard nodes.indices.contains(id) else { return false }
+        guard nodes.indices.contains(id), !nodes[id].pending, !nodes[id].cloudOnly else { return false }
         let path = nodes[id].path
         var current = DLInfo()
-        guard let cursor = dl_open(path, &current) else { return false }
+        guard let cursor = dl_scan_open(path, &current, readCloud ? 1 : 0) else { return false }
         defer { dl_close(cursor) }
         guard FileKey(current) == expected[id] else { return false }
         var complete = true
+        let words = Self.terms(query)
         while true {
             var info = DLInfo()
             var raw: UnsafePointer<CChar>?
@@ -339,25 +382,33 @@ public final class DiskScan {
             }
             guard info.directory == 0, info.skipped == 0, info.device == current.device,
                   info.mount_id == current.mount_id,
-                  query.isEmpty || name.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                  Self.matches(name, words)
             else { continue }
-            try visit(LargeFile(info, name: name, in: path, parent: id))
+            let counted = info.links <= 1 || duplicateNames[id]?[Data(name.utf8)] != FileKey(info)
+            try visit(LargeFile(info, name: name, in: path, parent: id, counted: counted))
         }
     }
 
     /// The desktop requests another batch only while this query is current.
-    public func fileMatches(_ text: String, startingAt start: Int) -> (files: [LargeFile], next: Int) {
-        guard !text.isEmpty, nodes.indices.contains(start) else { return ([], -1) }
+    public func fileMatches(_ text: String, startingAt start: Int, logical: Bool = false,
+                            hidden: Bool = true) -> (files: [LargeFile], next: Int, count: Int) {
+        guard !text.isEmpty, nodes.indices.contains(start) else { return ([], -1, 0) }
+        var count = 0
         var matches: [LargeFile] = []
         var i = start
         let deadline = Date().addingTimeInterval(0.12)
         func trim() {
-            matches.sort { Largest.precedes($1, $0) }
+            matches.sort {
+                if logical && $0.size != $1.size { return $0.size > $1.size }
+                return Largest.precedes($1, $0)
+            }
             if matches.count > 500 { matches.removeLast(matches.count - 500) }
         }
         repeat {
             if nodes[i].ownFileCount > 0 || nodes[i].uncountedLinks != nil {
                 visitFiles(in: i, matching: text) { file in
+                    if file.hidden && !hidden { return }
+                    count += 1
                     matches.append(file)
                     if matches.count == 1000 { trim() }
                 }
@@ -365,7 +416,7 @@ public final class DiskScan {
             i += 1
         } while i < nodes.count && Date() < deadline
         trim()
-        return (matches, i == nodes.count ? -1 : i)
+        return (matches, i == nodes.count ? -1 : i, count)
     }
 
     public func children(of id: Int, offset: Int = 0, limit: Int = 250) -> [Folder] {
@@ -375,8 +426,7 @@ public final class DiskScan {
 
     public func searchFolders(_ term: String, limit: Int = 200) -> [Folder] {
         guard !term.isEmpty, limit > 0 else { return [] }
-        return nodes.dropFirst().lazy.filter {
-            $0.name.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) != nil
-        }.prefix(limit).map(describe)
+        let words = Self.terms(term)
+        return nodes.dropFirst().lazy.filter { Self.matches($0.name, words) }.prefix(limit).map(describe)
     }
 }

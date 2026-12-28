@@ -8,6 +8,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <poll.h>
+
+int dl_stop_requested(void) {
+    struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+    return poll(&input, 1, 0) > 0 && (input.revents & POLLIN);
+}
 
 struct DLDirectory { DIR *stream; };
 
@@ -81,6 +87,11 @@ static int metadata(int fd, const char *name, DLInfo *out) {
 
 int dl_inspect(const char *path, DLInfo *info) {
     return metadata(AT_FDCWD, path, info);
+}
+
+DLDirectory *dl_scan_open(const char *path, DLInfo *info, int read_cloud) {
+    (void)read_cloud;
+    return dl_open(path, info);
 }
 
 DLDirectory *dl_open(const char *path, DLInfo *info) {

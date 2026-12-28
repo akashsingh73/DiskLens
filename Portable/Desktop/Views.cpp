@@ -14,7 +14,11 @@ Row Window::folderRow(int id) const {
     r.key = n.key;
     r.id = id;
     r.parent = model.parentId(id);
-    r.kind = id < 0 ? "Files" : n.unreadable ? "Partial folder" : "Folder";
+    r.kind = id < 0         ? "Files"
+             : n.cloud      ? "Cloud folder"
+             : n.pending    ? "Waiting"
+             : n.unreadable ? "Partial folder"
+                            : "Folder";
     r.allocated = id < 0 ? n.directAllocated : n.allocated;
     r.files = id < 0 ? n.directFiles : n.files;
     r.size = id < 0 ? n.directSize : n.size;
@@ -27,14 +31,18 @@ Row Window::folderRow(int id) const {
     return r;
 }
 void Window::displayList(QList<Column> headers, QList<Row> rows, int sort, QString noRows) {
-    const int view = search->text().trimmed().isEmpty() ? tabs->currentIndex() : Search;
-    table->setAccessibleName(view == Search ? "Search results" : tabs->tabToolTip(view));
+    listView = -1;
+    const int view = tabs->currentIndex();
+    table->setAccessibleName(tabs->tabToolTip(view));
     table->setUpdatesEnabled(false);
     table->setSortingEnabled(false);
     proxy.sort(-1);
     listing.set(headers, std::move(rows));
     auto *h = table->horizontalHeader();
     QSettings prefs;
+    auto sortKey = QString("sort/%1/").arg(view);
+    auto fieldToSort = prefs.value(sortKey + "field", -1).toInt();
+    auto direction = Qt::DescendingOrder;
     for (int i = 0; i < headers.size(); ++i) {
         if (auto *old = table->itemDelegateForColumn(i)) {
             table->setItemDelegateForColumn(i, nullptr);
@@ -44,14 +52,24 @@ void Window::displayList(QList<Column> headers, QList<Row> rows, int sort, QStri
         auto field = headers[i].field;
         table->setColumnHidden(
             i, i && prefs.value(QString("columns/%1/%2").arg(view).arg(field), false).toBool());
-        if (i) table->setColumnWidth(i, headers[i].width);
+        if (i)
+            table->setColumnWidth(
+                i,
+                qBound(72, prefs.value(QString("width/%1/%2").arg(view).arg(field), headers[i].width).toInt(),
+                       4096));
+        if (int(field) == fieldToSort && !table->isColumnHidden(i)) {
+            sort = i;
+            direction =
+                prefs.value(sortKey + "ascending", false).toBool() ? Qt::AscendingOrder : Qt::DescendingOrder;
+        }
         if (field == Share) table->setItemDelegateForColumn(i, new SizeBar(pref, table));
     }
-    h->setSortIndicator(sort, Qt::DescendingOrder);
+    h->setSortIndicator(sort, direction);
     table->setSortingEnabled(true);
     table->verticalHeader()->setDefaultSectionSize(view == Ages ? 43 : 28);
     table->scrollToTop();
     table->setUpdatesEnabled(true);
+    listView = view;
     empty->setText(noRows);
     views->setCurrentWidget(listing.rows.isEmpty() ? static_cast<QWidget *>(empty) : table);
 }
@@ -68,13 +86,17 @@ void Window::details() {
     if (filesFor == id) {
         for (const auto &file : std::as_const(direct))
             if (pref.hidden || !file.hidden) rows.append(file);
-    } else if (!scanning) {
+    } else if (!scanning && process && !node.pending && !node.cloud) {
         direct.clear();
         filesFor = id;
         readingFiles = true;
         request("files");
     }
-    displayList(headers, std::move(rows), 1, readingFiles ? "Reading files…" : "This folder is empty.");
+    QString placeholder = node.pending   ? "This folder hasn’t been scanned yet."
+                          : node.cloud   ? "This folder is in the cloud. Choose Read Now to see its contents."
+                          : readingFiles ? "Reading files…"
+                                         : "This folder is empty.";
+    displayList(headers, std::move(rows), 1, placeholder);
     showStatus(readingFiles ? "Reading files…"
                             : countText(listing.rows.size()) +
                                   " items  ·  Double-click a folder to open it. Right-click for more.");
@@ -89,7 +111,9 @@ void Window::showView() {
     if (!scanning) ++token;
     int view = tabs->currentIndex();
     plot->hide();
+    changeSummary->hide();
     detailToggle->hide();
+    chartIcon->setPixmap(glyph(Glyph(view), pref.accent()).pixmap(16, 16));
     chartBar->setVisible(view == Chart);
     chartChoices->button(0)->parentWidget()->setVisible(view == Chart);
     if (view == Chart || view == Treemap) {
@@ -97,7 +121,7 @@ void Window::showView() {
         subTitle->setText(model.name(id) + "   " + model.label(id));
         map->display(id, view == Chart);
         views->setCurrentWidget(map);
-        showStatus(view == Chart ? "Double-click a section to open it. Right-click for more."
+        showStatus(view == Chart ? "Click a section or legend row to open it. Right-click for more."
                                  : "Double-click a tile to open it. Right-click for more.");
     } else if (view == Details)
         details();
@@ -108,50 +132,17 @@ void Window::showView() {
         analysis(view);
 }
 
-void Window::runSearch() {
-    auto term = search->text().trimmed();
-    if (term.isEmpty() || model.nodes.isEmpty() || scanning) return;
-    chartBar->hide();
-    plot->hide();
-    matches.clear();
-    for (int i = 1; i < model.nodes.size(); ++i) {
-        const auto &n = model.nodes[i];
-        if ((pref.hidden || !n.hidden) && n.name.contains(term, Qt::CaseInsensitive))
-            matches.append(folderRow(i));
-    }
-    for (auto obj : summary["topFiles"].toArray()) {
-        auto r = Row::file(obj.toObject());
-        if ((pref.hidden || !r.hidden) && r.name.contains(term, Qt::CaseInsensitive)) matches.append(r);
-    }
-    searching = true;
-    showMatches();
-    request("matches");
-}
-void Window::showMatches() {
-    std::stable_sort(matches.begin(), matches.end(),
-                     [](const Row &a, const Row &b) { return a.allocated > b.allocated; });
-    QSet<QString> seen;
-    QList<Row> result;
-    for (const auto &row : std::as_const(matches)) {
-        if (seen.contains(row.path)) continue;
-        result.append(row);
-        seen.insert(row.path);
-        if (result.size() >= 500) break;
-    }
-    matches = std::move(result);
-    displayList({{Name, "Search Results", 0}, onDisk, kind, where}, matches, 1,
-                searching ? "Searching files…" : "No matching files or folders");
-    showStatus(countText(matches.size()) + (matches.size() == 500 ? " largest matches" : " matches") +
-               (searching ? "   ·   Searching files…" : ""));
-}
 void Window::activate(const QModelIndex &index) {
-    if (scanning || !index.isValid()) return;
+    if (!index.isValid() || !proxy.mapToSource(index).isValid()) return;
     auto row = listing.rows[proxy.mapToSource(index).row()];
-    if (row.id >= 0) {
-        if (tabs->currentIndex() >= FileTypes || !search->text().isEmpty()) tabs->setCurrentIndex(Details);
+    if (row.id < -1 && row.parent >= 0) {
+        tabs->setCurrentIndex(Details);
+        enter(row.id);
+    } else if (row.id >= 0) {
+        if (tabs->currentIndex() >= FileTypes) tabs->setCurrentIndex(Details);
         enter(row.id);
     } else if (row.parent >= 0) {
-        if (tabs->currentIndex() == Details && search->text().isEmpty()) {
+        if (tabs->currentIndex() == Details) {
             preview(row);
             return;
         }
@@ -170,6 +161,11 @@ void Window::analysis(int view) {
     chartBar->show();
     chartChoices->button(0)->parentWidget()->hide();
     QString title;
+    if (view == Suggestions || view == Ages) {
+        chartBar->hide();
+        showReview(view == Ages);
+        return;
+    }
     if (view == TopFiles) {
         qint64 sum = 0;
         for (auto item : summary["topFiles"].toArray()) {
@@ -183,11 +179,9 @@ void Window::analysis(int view) {
         displayList({{Name, "Name", 0}, onDisk, sizeCol, share, modified, where}, std::move(rows), 1,
                     "No files found.");
         showStatus("Double-click a file to show it in Details. Right-click for more.");
-    } else if (view == FileTypes || view == Ages) {
-        const bool ages = view == Ages;
-        qint64 old = 0;
+    } else if (view == FileTypes) {
         QHash<QString, int> colors;
-        for (auto obj : summary[ages ? "ages" : "types"].toArray()) {
+        for (auto obj : summary["types"].toArray()) {
             auto group = obj.toObject();
             Row r;
             r.name = group["name"].toString();
@@ -195,14 +189,9 @@ void Window::analysis(int view) {
             r.size = group["size"].toInteger();
             r.files = group["count"].toInteger();
             r.share = root.allocated ? double(r.allocated) / root.allocated : 0;
-            if (ages) {
-                if (rows.size() >= 5) old += r.allocated;
-                r.color = QColor::fromHsvF(.38 * (1. - rows.size() / 7.), .62, .86);
-            } else {
-                r.kind = fileGroup(r.name);
-                if (!colors.contains(r.kind)) colors[r.kind] = int(colors.size());
-                r.color = swatch(colors[r.kind]);
-            }
+            r.kind = fileGroup(r.name);
+            if (!colors.contains(r.kind)) colors[r.kind] = int(colors.size());
+            r.color = swatch(colors[r.kind]);
             rows.append(r);
         }
         qint64 groupBytes = 0;
@@ -210,36 +199,71 @@ void Window::analysis(int view) {
             groupBytes += r.allocated;
         for (auto &r : rows)
             r.share = groupBytes ? double(r.allocated) / groupBytes : 0;
-        if (!ages) {
-            plot->types(rows, typeFilter);
-            if (!typeFilter.isEmpty()) {
-                rows.removeIf([this](const Row &r) { return r.kind != typeFilter; });
-                detailToggle->setText("Show all types");
-                detailToggle->show();
-            }
+        plot->types(rows, typeFilter);
+        if (!typeFilter.isEmpty()) {
+            rows.removeIf([this](const Row &r) { return r.kind != typeFilter; });
+            detailToggle->setText("Show all types");
+            detailToggle->show();
         }
-        title = ages ? pref.bytes(old) + " unchanged for at least a year"
-                     : countText(rows.size()) + " file types in this scan";
-        QList<Column> cols{{Name, ages ? "Last Modified" : "Extension", 0}, onDisk, share, sizeCol, fileCol};
-        if (!ages)
-            cols.insert(1, {Kind, "Group", 160});
-        else
-            cols[2].width = qBound(150, views->width() - 510, 500);
-        displayList(cols, std::move(rows), ages ? -1 : 2, "No files found.");
-        showStatus(ages ? "Age is based on the last modification date."
-                        : "Click a group or slice to filter the extensions below.");
+        title = "By type   ·   Whole scan";
+        displayList({{Name, "Extension", 0}, {Kind, "Type", 140}, onDisk, share, sizeCol, fileCol},
+                    std::move(rows), 2, "No files found.");
+        showStatus("Click a group or slice to filter the extensions below.");
     } else if (view == History) {
-        title = countText(history.size()) + " scans of " + root.name;
-        if (history.size() > 1) title += "   ·   " + countText(changes.size()) + " changed folders";
+        title = countNoun(history.size(), "scan") + " of " + root.name;
+        if (!deltas.isEmpty()) title += "   ·   " + countNoun(changes.size(), "change");
         plot->timeline(history);
+        if (!deltas.isEmpty() && !showScans) {
+            auto *line = static_cast<QHBoxLayout *>(changeSummary->layout());
+            while (line->count() > 1) {
+                auto *item = line->takeAt(0);
+                delete item->widget();
+                delete item;
+            }
+            auto chip = [&](const QString &text, QColor color) {
+                auto *label = new QLabel;
+                label->setTextFormat(Qt::PlainText);
+                label->setText(text);
+                QColor bg = color;
+                bg.setAlpha(24);
+                label->setStyleSheet("color:" + color.name() + ";background:" + bg.name(QColor::HexArgb) +
+                                     ";border-radius:8px;padding:3px 8px;font-size:12px;");
+                line->insertWidget(line->count() - 1, label);
+            };
+            const QColor gain = pref.dark ? "#ffae55" : "#ac5900", loss = pref.dark ? "#50d995" : "#10834d";
+            const auto net = deltas.value(0);
+            chip((net > 0 ? "+" : QString()) + pref.bytes(net, true), net > 0   ? gain
+                                                                      : net < 0 ? loss
+                                                                                : pref.muted());
+            int grew = 0, shrank = 0, added = 0, removed = 0, renamed = 0;
+            for (const auto &r : std::as_const(changes)) {
+                if (r.note == "New folder")
+                    ++added;
+                else if (r.note == "No longer in scan")
+                    ++removed;
+                else if (r.note.startsWith("Renamed"))
+                    ++renamed;
+                else if (r.change.value_or(0) > 0)
+                    ++grew;
+                else
+                    ++shrank;
+            }
+            if (grew) chip(countText(grew) + " grew", gain);
+            if (shrank) chip(countText(shrank) + " shrank", loss);
+            if (added) chip(countText(added) + " new", pref.accent());
+            if (removed) chip(countText(removed) + " removed", pref.muted());
+            if (renamed) chip(countText(renamed) + " renamed", pref.muted());
+            changeSummary->show();
+        }
         if (!changes.isEmpty()) {
             detailToggle->setText(showScans ? "Show Changes" : "Show Scans");
             detailToggle->show();
         }
         if (!changes.isEmpty() && !showScans) {
             displayList({{Name, "Folder", 0}, change, onDisk, {Note, "Status", 165}, where}, changes);
-            showStatus("Largest changes since the previous scan. Comparison covers up to 512 folders in the "
-                       "first four levels.");
+            showStatus("Compared with " + shortTime(baseTime) +
+                       (baseRoot == rootPath ? "" : " in " + native(baseRoot)) +
+                       "   ·   Largest changes first");
         } else {
             for (int i = history.size() - 1; i >= 0; --i) {
                 auto h = history[i].toObject();
@@ -258,43 +282,6 @@ void Window::analysis(int view) {
                        : changes.isEmpty() ? "No changes in the tracked folder sizes."
                                            : "Recorded sizes for this folder.");
         }
-    } else {
-        qint64 bytes = 0;
-        QSet<int> inside;
-        for (int i = 1; i < model.nodes.size(); ++i) {
-            const auto &b = model.nodes[i];
-            if (inside.contains(b.parent)) {
-                inside.insert(i);
-                continue;
-            }
-            auto name = b.name.toLower();
-            QString why;
-            if (name == "node_modules")
-                why = "Installed JavaScript dependencies";
-            else if (name == "__pycache__")
-                why = "Python bytecode cache";
-            else if (name == ".cache" || name == ".npm" || name == "npm-cache" || name == ".gradle")
-                why = "Application or build cache";
-            else if (name == "deriveddata" || name == ".build")
-                why = "Build products";
-            else if (name == "downloads")
-                why = "Review previous downloads";
-            else if (name == "temp" || name == "tmp")
-                why = "Review temporary files";
-            else if (name == ".trash" || name == "$recycle.bin" || name == "trash")
-                why = "Review items in the trash";
-            if (why.isEmpty() || !b.allocated) continue;
-            inside.insert(i);
-            Row r = folderRow(i);
-            r.note = why;
-            r.share = root.allocated ? double(r.allocated) / root.allocated : 0;
-            bytes += r.allocated;
-            rows.append(r);
-        }
-        title = pref.bytes(bytes) + " in " + countText(rows.size()) + " places to review";
-        displayList({{Name, "Folder", 0}, onDisk, share, {Note, "Why review it", 245}, where}, rows, 1,
-                    "No common cache or download folders found in this scan.");
-        showStatus("Review the contents before removing anything. Double-click a folder to open it.");
     }
     subTitle->setText(title);
 }

@@ -1,5 +1,16 @@
 #include "Window.h"
 #include "../Native/Identity.hpp"
+#ifdef DISKLENS_PDF
+#include <QPdfDocument>
+#endif
+#ifdef DISKLENS_DBUS
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#endif
+#ifdef Q_OS_WIN
+#include <shobjidl.h>
+#endif
 
 namespace {
 #ifdef Q_OS_WIN
@@ -116,44 +127,21 @@ void Window::reveal(const Row &row) {
 #ifdef Q_OS_WIN
     QProcess::startDetached("explorer.exe", {"/select,", native(row.path)});
 #else
-    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(row.path).absolutePath()));
+    auto parent = QUrl::fromLocalFile(QFileInfo(row.path).absolutePath());
+#ifdef DISKLENS_DBUS
+    auto message =
+        QDBusMessage::createMethodCall("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+                                       "org.freedesktop.FileManager1", "ShowItems");
+    message << QStringList{QUrl::fromLocalFile(row.path).toString(QUrl::FullyEncoded)} << QString();
+    auto *call = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message, 3000), this);
+    connect(call, &QDBusPendingCallWatcher::finished, this, [parent](QDBusPendingCallWatcher *done) {
+        if (done->isError()) QDesktopServices::openUrl(parent);
+        done->deleteLater();
+    });
+#else
+    QDesktopServices::openUrl(parent);
 #endif
-}
-void Window::preview(const Row &r) {
-    if (!same(r.path, r.key)) return;
-    QDialog dialog(this);
-    dialog.setWindowTitle(r.name);
-    dialog.setMinimumWidth(400);
-    QVBoxLayout l(&dialog);
-    auto *caption = new QLabel;
-    caption->setTextFormat(Qt::PlainText);
-    caption->setWordWrap(true);
-    caption->setText(native(r.path) + "\n" + pref.bytes(r.allocated) + " on disk   ·   " +
-                     pref.bytes(r.size) + " logical size\n" + shortTime(r.modified));
-    l.addWidget(caption);
-    if (r.id < 0 && r.kind == "Images" && r.size < 50000000) {
-        QImageReader image(r.path);
-        auto size = image.size();
-        if (size.isValid() && qint64(size.width()) * size.height() <= 64000000) {
-            image.setScaledSize(size.scaled(680, 440, Qt::KeepAspectRatio));
-            auto *photo = new QLabel;
-            photo->setPixmap(QPixmap::fromImage(image.read()));
-            l.addWidget(photo);
-        }
-    } else if (r.id < 0 &&
-               (r.kind == "Code" || r.path.endsWith(".txt", Qt::CaseInsensitive) || r.path.endsWith(".md"))) {
-        QFile file(r.path);
-        if (file.open(QIODevice::ReadOnly)) {
-            auto *text = new QPlainTextEdit(QString::fromUtf8(file.read(65536)));
-            text->setReadOnly(true);
-            text->setMinimumSize(560, 300);
-            l.addWidget(text);
-        }
-    }
-    auto *close = new QPushButton("Close");
-    l.addWidget(close, 0, Qt::AlignRight);
-    connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
-    dialog.exec();
+#endif
 }
 
 void Window::context(QList<Row> items, QPoint pos) {
@@ -183,16 +171,16 @@ void Window::context(QList<Row> items, QPoint pos) {
         m.addAction("Expand All Below", this, [this, r] { tree->expandRecursively(model.item(r.id), 6); });
         m.addAction("Collapse", this, [this, r] { tree->collapse(model.item(r.id)); });
     }
-    if (!r.key.isEmpty() && r.id != 0 && r.id >= -1) {
+    if (!incomplete && !replacement && !r.key.isEmpty() && r.id != 0 && r.id >= -1) {
         m.addSeparator();
         m.addAction(trashLabel + "…", this, [this, items] { removeItems(items, false); });
         m.addAction("Delete Immediately…", this, [this, items] { removeItems(items, true); });
     }
-    if (!trashHistory.isEmpty()) m.addAction("Undo " + trashLabel, this, &Window::undo);
+    if (!replacement && !trashHistory.isEmpty()) m.addAction("Undo " + trashLabel, this, &Window::undo);
     if (!m.isEmpty()) m.exec(pos);
 }
 void Window::removeItems(QList<Row> items, bool permanent) {
-    if (scanning || items.isEmpty() || model.nodes.isEmpty()) return;
+    if (incomplete || scanning || replacement || items.isEmpty() || model.nodes.isEmpty()) return;
     auto refuse = [this](const QString &path) {
         QMessageBox::warning(this, "Cannot remove item",
                              "The selection includes a protected, linked, inaccessible or changed item. "
@@ -209,7 +197,8 @@ void Window::removeItems(QList<Row> items, bool permanent) {
     QList<Entry> plan;
     for (const auto &item : items) {
         DLInfo info{};
-        if (item.id == 0 || item.id < -1 || item.parent < 0 || item.parent >= model.nodes.size() ||
+        if (item.id >= model.nodes.size() || item.id == 0 || item.id < -1 || item.parent < 0 ||
+            item.parent >= model.nodes.size() ||
             !same(QFileInfo(item.path).absolutePath(), model.nodes[item.parent].key) ||
             !inside(item.path, rootPath) || protectedPath(item.path) || !inspect(item.path, info) ||
             identity(info) != item.key || info.device != root.device || info.mount_id != root.mount_id ||
@@ -293,11 +282,11 @@ void Window::removeItems(QList<Row> items, bool permanent) {
             trashHistory.clear();
         }
     }
-    scan(rootPath);
+    refreshInPlace();
     if (!error.isEmpty()) QMessageBox::information(this, "DiskLens", error);
 }
 void Window::undo() {
-    if (scanning || trashHistory.isEmpty()) return;
+    if (scanning || replacement || trashHistory.isEmpty()) return;
     const auto lastTrash = trashHistory.takeLast();
     QList<Trashed> failed;
     for (const auto &t : lastTrash) {
@@ -316,9 +305,172 @@ void Window::undo() {
 #endif
     }
     if (!failed.isEmpty()) trashHistory.append(failed);
-    scan(rootPath);
+    if (failed.size() != lastTrash.size()) refreshInPlace();
     if (!failed.isEmpty())
         QMessageBox::warning(this, "Cannot undo",
                              "The original path is occupied, the item changed, or its location is "
                              "unavailable. DiskLens left it in the trash.");
+}
+
+namespace {
+bool picturePreview(QVBoxLayout &layout, const Row &r) {
+    if (r.size >= 50000000) return false;
+    QImageReader image(r.path);
+    image.setAutoTransform(true);
+    const auto size = image.size();
+    if (!size.isValid() || qint64(size.width()) * size.height() > 64000000) return false;
+    image.setScaledSize(size.scaled(680, 440, Qt::KeepAspectRatio));
+    auto bitmap = image.read();
+    if (bitmap.isNull()) return false;
+    auto *photo = new QLabel;
+    photo->setPixmap(QPixmap::fromImage(bitmap));
+    layout.addWidget(photo, 1, Qt::AlignCenter);
+    return true;
+}
+
+bool textPreview(QVBoxLayout &layout, const Row &r) {
+    QFile file(r.path);
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    auto buffer = file.read(65536);
+    if (buffer.isEmpty() || buffer.contains('\0')) return false;
+    if (!file.atEnd()) {
+        // A UTF-8 character can span the end of the sample.
+        for (int i = 0; i < 3 && !buffer.isValidUtf8(); ++i)
+            buffer.chop(1);
+    }
+    if (!buffer.isValidUtf8()) return false;
+    auto *text = new QPlainTextEdit(QString::fromUtf8(buffer));
+    text->setReadOnly(true);
+    text->setMinimumSize(560, 300);
+    layout.addWidget(text);
+    if (!file.atEnd()) layout.addWidget(new QLabel("Showing the first 64 KiB."));
+    return true;
+}
+
+#ifdef DISKLENS_PDF
+bool pdfPreview(QDialog &dialog, QVBoxLayout &layout, const Row &r) {
+    auto *document = new QPdfDocument(&dialog);
+    if (document->load(r.path) != QPdfDocument::Error::None || !document->pageCount()) return false;
+    auto *image = new QLabel;
+    image->setAlignment(Qt::AlignCenter);
+    image->setFixedSize(620, 410);
+    auto *pages = new QSpinBox;
+    pages->setRange(1, document->pageCount());
+    pages->setPrefix("Page ");
+    pages->setSuffix(" of " + countText(document->pageCount()));
+    auto render = [image, document](int n) {
+        auto size = document->pagePointSize(n - 1).scaled(image->size(), Qt::KeepAspectRatio);
+        if (size.isEmpty()) return;
+        auto page = QPixmap::fromImage(document->render(n - 1, (size * 2).toSize()));
+        page.setDevicePixelRatio(2);
+        image->setPixmap(page);
+    };
+    QObject::connect(pages, &QSpinBox::valueChanged, &dialog, render);
+    layout.addWidget(image, 1, Qt::AlignCenter);
+    layout.addWidget(pages, 0, Qt::AlignCenter);
+    render(1);
+    return true;
+}
+#endif
+
+#ifdef Q_OS_WIN
+bool shellPreview(QVBoxLayout &layout, const Row &r) {
+    // Reuse Windows' thumbnail cache without starting third-party handlers.
+    auto path = native(r.path).toStdWString();
+    IShellItemImageFactory *factory = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&factory)))) return false;
+    HBITMAP bitmap = nullptr;
+    HRESULT result =
+        factory->GetImage({640, 400}, SIIGBF(SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY), &bitmap);
+    factory->Release();
+    if (FAILED(result) || !bitmap) return false;
+    auto image = QImage::fromHBITMAP(bitmap);
+    DeleteObject(bitmap);
+    if (image.isNull()) return false;
+    auto *thumb = new QLabel;
+    thumb->setPixmap(QPixmap::fromImage(image));
+    layout.addWidget(thumb, 1, Qt::AlignCenter);
+    return true;
+}
+#endif
+} // namespace
+
+void Window::preview(const Row &r) {
+    if (r.key.isEmpty() || !same(r.path, r.key)) {
+        showStatus("Preview unavailable. This entry has changed or cannot be read locally.");
+        return;
+    }
+    QDialog dialog(this);
+    dialog.setWindowTitle(r.name);
+    dialog.setMinimumWidth(450);
+    QVBoxLayout layout(&dialog);
+    auto *head = new QHBoxLayout;
+    auto *icon = new QLabel;
+    icon->setPixmap(glyph(r.id >= 0 ? FolderIcon : FileIcon, pref.muted()).pixmap(38, 38));
+    head->addWidget(icon);
+    auto *title = new QVBoxLayout;
+    auto *name = new QLabel;
+    name->setObjectName("heading");
+    name->setTextFormat(Qt::PlainText);
+    name->setText(fontMetrics().elidedText(r.name, Qt::ElideMiddle, 540));
+    title->addWidget(name);
+    auto *caption = new QLabel;
+    caption->setObjectName("muted");
+    caption->setTextFormat(Qt::PlainText);
+    caption->setText(pref.bytes(r.allocated) + " on disk   ·   " + pref.bytes(r.size) + " logical size" +
+                     (r.modified ? "   ·   " + shortTime(r.modified) : QString()));
+    title->addWidget(caption);
+    head->addLayout(title, 1);
+    layout.addLayout(head);
+    if (r.id >= 0 && r.id < model.nodes.size()) {
+        auto *stats = new QLabel(countNoun(r.files, "file") + "   ·   " + countNoun(r.folders, "folder"));
+        layout.addWidget(stats);
+        auto children = model.nodes[r.id].children;
+        std::stable_sort(children.begin(), children.end(),
+                         [&](int a, int b) { return model.nodes[a].allocated > model.nodes[b].allocated; });
+        if (!children.isEmpty()) {
+            auto *largest = new QTreeWidget;
+            largest->setHeaderLabels({"Largest folders", "On Disk"});
+            largest->setRootIsDecorated(false);
+            largest->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+            for (int i : children) {
+                const auto &folder = model.nodes[i];
+                if (!pref.hidden && folder.hidden) continue;
+                auto *line =
+                    new QTreeWidgetItem(largest, QStringList{folder.name, pref.bytes(folder.allocated)});
+                line->setIcon(0, glyph(FolderIcon));
+                if (largest->topLevelItemCount() == 10) break;
+            }
+            layout.addWidget(largest);
+        }
+    } else if (r.id == -1 && QFileInfo(r.path).isFile()) {
+        bool rendered = false;
+        const auto suffix = QFileInfo(r.path).suffix().toLower();
+#ifdef DISKLENS_PDF
+        if (suffix == "pdf" && r.size < 100000000) rendered = pdfPreview(dialog, layout, r);
+#endif
+        if (!rendered && r.kind == "Images") rendered = picturePreview(layout, r);
+        if (!rendered && (r.kind == "Code" || r.kind == "Documents" || suffix == "json" || suffix == "xml" ||
+                          suffix == "yaml" || suffix == "log" || suffix == "csv" || suffix.isEmpty()))
+            rendered = textPreview(layout, r);
+#ifdef Q_OS_WIN
+        if (!rendered) rendered = shellPreview(layout, r);
+#endif
+        if (!rendered) layout.addWidget(new QLabel("No inline preview is available for this file."));
+    }
+    auto *path = new QLabel;
+    path->setObjectName("muted");
+    path->setTextFormat(Qt::PlainText);
+    path->setText(fontMetrics().elidedText(native(r.path), Qt::ElideMiddle, 560));
+    path->setToolTip(native(r.path).toHtmlEscaped());
+    path->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout.addWidget(path);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    auto *show = buttons->addButton("Reveal", QDialogButtonBox::ActionRole);
+    connect(show, &QPushButton::clicked, &dialog, [this, r] { reveal(r); });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout.addWidget(buttons);
+    auto *space = new QShortcut(QKeySequence(Qt::Key_Space), &dialog);
+    connect(space, &QShortcut::activated, &dialog, &QDialog::reject);
+    dialog.exec();
 }

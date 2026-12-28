@@ -42,7 +42,7 @@ class AnalysisPlot final : public QWidget {
         groups.clear();
         points = history;
         setAccessibleName("Space on disk over time");
-        setFixedHeight(152);
+        setFixedHeight(history.size() < 2 ? 72 : 152);
         show();
         update();
     }
@@ -52,7 +52,12 @@ class AnalysisPlot final : public QWidget {
         targets.clear();
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        if (!points.isEmpty())
+        if (points.size() < 2 && groups.isEmpty()) {
+            p.setPen(pref.muted());
+            p.drawText(rect(), Qt::AlignCenter,
+                       points.isEmpty() ? "Complete a scan to start tracking space over time."
+                                        : "Scan this folder again to compare space over time.");
+        } else if (!points.isEmpty())
             drawTrend(p);
         else if (!groups.isEmpty())
             drawTypes(p);
