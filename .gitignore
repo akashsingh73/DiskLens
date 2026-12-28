@@ -24,3 +24,7 @@ DerivedData/
 *.provisionprofile
 .env
 .env.*
+
+# Portable Swift package and Qt builds
+/.build/
+/.swiftpm/

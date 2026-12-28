@@ -15,6 +15,8 @@ and how old your data is.
 
 Requires macOS 14 (Sonoma) or later, on Apple silicon or Intel.
 
+For Windows and Linux, see the [desktop preview and build instructions](Portable/README.md).
+
 ## Install
 
 1. Install Apple's free Command Line Tools, if you haven't already:
