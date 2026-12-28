@@ -8,8 +8,10 @@ extension DiskLensTests {
         wordingTests(c)
         keyTests(c)
         driveTrashTests(c)
+        undoIdentityTests(c)
         readBackTests(c)
         trashInsideTests(c)
+        movedCloudFolderTests(c)
         partialDeleteTests(c)
         driveRemovalTests(c)
     }
@@ -167,6 +169,58 @@ extension DiskLensTests {
 
         func remove() {
             try? FileManager.default.removeItem(atPath: top)
+        }
+    }
+
+    /// Reuse the exact same Trash path, including for an item of the same kind and size.
+    /// The original is moved aside so the two identities are distinct on every file system.
+    @MainActor
+    private static func undoIdentityTests(_ c: Checks) {
+        c.section("Undo after a name in the Trash is used again")
+        guard let place = Playground() else {
+            c.fail("couldn't make the test folder")
+            return
+        }
+        defer { place.remove() }
+        for name in ["file", "folder", "link"] {
+            let original = place.root + "/" + name
+            let trashed = place.away + "/" + name + " 2"
+            let saved = trashed + "-saved"
+            func makeItem() {
+                switch name {
+                case "folder": place.write("folder/content", 100)
+                case "link": symlink("target", original)
+                default: place.write("file", 100)
+                }
+            }
+            makeItem()
+            guard rename(original, trashed) == 0, let first = place.facts(trashed) else {
+                c.fail("couldn't move the test \(name)")
+                continue
+            }
+            let item = FileActions.TrashedItem(original: original, trashed: trashed)
+            c.equal(item.isFolder, name == "folder", "Undo recognizes the \(name)")
+            guard rename(trashed, saved) == 0 else {
+                c.fail("couldn't set aside the first \(name)")
+                continue
+            }
+            c.expect(FileActions.putBack(item) != nil, "a missing \(name) can't be restored")
+            let unverified = FileActions.TrashedItem(original: original, trashed: trashed)
+            makeItem()
+            guard rename(original, trashed) == 0, let second = place.facts(trashed), first.key != second.key else {
+                c.fail("couldn't put a different \(name) at the same path")
+                continue
+            }
+            c.expect(FileActions.putBack(item) != nil, "Undo refuses a replacement \(name)")
+            c.expect(FileActions.putBack(unverified) != nil, "Undo requires a known identity for the \(name)")
+            c.equal(place.facts(trashed)?.key, second.key, "the replacement \(name) stays in the Trash")
+            c.expect(place.facts(original) == nil, "the original \(name) path stays empty")
+            guard rename(trashed, trashed + "-replacement") == 0, rename(saved, trashed) == 0 else {
+                c.fail("couldn't return the first \(name) to the Trash")
+                continue
+            }
+            c.expect(FileActions.putBack(item) == nil, "Undo accepts the original \(name)")
+            c.equal(place.facts(original)?.key, first.key, "the right \(name) came back")
         }
     }
 
@@ -436,6 +490,82 @@ extension DiskLensTests {
                 "a drive's Trash in a scan of the drive")
     }
 
+    /// Local folders stand in for unread cloud folders. Move them before asking the real readers
+    /// to fetch their contents, and leave different files at the old paths.
+    @MainActor
+    private static func movedCloudFolderTests(_ c: Checks) {
+        c.section("Deferred cloud reads after Trash, Undo and deletion")
+        guard let place = Playground() else {
+            c.fail("couldn't make the test folder")
+            return
+        }
+        defer { place.remove() }
+        let root = place.root
+        let fm = FileManager.default
+        for path in [".Trash", "parent/child", "single", "gone/inner", "gone-too"] {
+            try? fm.createDirectory(atPath: root + "/" + path, withIntermediateDirectories: true)
+        }
+        guard let scan = place.scan(), let trash = scan.readFolder(at: root + "/.Trash"),
+              let parent = scan.readFolder(at: root + "/parent"),
+              let child = scan.readFolder(at: root + "/parent/child"),
+              let single = scan.readFolder(at: root + "/single"),
+              let gone = scan.readFolder(at: root + "/gone"),
+              let inner = scan.readFolder(at: root + "/gone/inner"),
+              let direct = scan.readFolder(at: root + "/gone-too") else {
+            c.fail("couldn't scan the cloud test folders")
+            return
+        }
+        var stats = ScanAccumulator(topCount: 0)
+        stats.cloudFolders = [child, single, inner, direct]
+        for node in stats.cloudFolders { node.cloudOnly = true }
+        scan.absorb(stats)
+        let unread = Node(name: single.name, parent: nil)
+        unread.cloudOnly = true
+        scan.fillIn(ScanPiece(placeholder: single, contents: unread, stats: ScanAccumulator(topCount: 0)))
+        c.equal(scan.cloudOnlyFolders, 4, "an unsuccessful read keeps just one entry per folder")
+        place.write("parent/child/moved.txt", 14_000)
+        place.write("single/restored.txt", 22_000)
+
+        func move(_ node: Node, to destination: Node, as name: String) -> Bool {
+            let path = destination.path + "/" + name
+            guard rename(node.path, path) == 0 else { return false }
+            scan.moveFolder(node, from: node.path, to: path, into: destination)
+            return true
+        }
+        guard move(parent, to: trash, as: "parent 2"), move(single, to: trash, as: "single 2") else {
+            c.fail("couldn't move the folders to the test Trash")
+            return
+        }
+        let moved = scan.cloudFolders
+        c.equal(moved.first { $0.node === child }?.path, root + "/.Trash/parent 2/child", "a descendant follows its parent")
+        c.equal(moved.first { $0.node === single }?.name, "single 2", "the Trash can rename a placeholder")
+        c.expect(scan.readFolder(at: single.path) == nil, "a placeholder can't receive restored files")
+        guard let copy = scan.readFolder(at: single.path, includingCloud: true), copy === single,
+              move(copy, to: scan.root, as: "single") else {
+            c.fail("Undo couldn't move the cloud placeholder back")
+            return
+        }
+        for folder in [gone, direct] {
+            c.expect(FileActions.deleteImmediately(folder.path) == nil, "the test folder was removed")
+            takeOut(folder, of: scan)
+        }
+        c.equal(scan.cloudOnlyFolders, 2, "deletion drops both a nested and a direct cloud folder")
+        let jobs = scan.cloudFolders
+        c.equal(jobs.map(\.path).sorted(), [root + "/.Trash/parent 2/child", root + "/single"],
+                "only the folders still in the tree are queued, at their current paths")
+        place.write("parent/child/wrong.txt", 1)
+        place.write(".Trash/single 2/wrong.txt", 2)
+        let inbox = ScanInbox()
+        ScanEngine.readCloudFolders(jobs, rootDevice: scan.rootDevice, links: scan.links, topCount: scan.topCount,
+                                    now: scan.scanTime, progress: ScanProgress(), deliver: { inbox.add($0) })
+        scan.fillIn(inbox.takeAll())
+        c.equal(scan.topFiles.map(\.path).sorted(), [child.path + "/moved.txt", single.path + "/restored.txt"],
+                "the readers see the moved and restored files, never the replacements")
+        c.equal(scan.root.size, 36_000, "the live tree contains the right bytes")
+        c.equal(scan.cloudOnlyFolders, 0, "all deferred reads finished")
+        c.equal(scan.piecesWaiting, 0, "no reads are waiting for a removed folder")
+    }
+
     /// A folder only partly deleted (something in it is locked): what's left is read again.
     @MainActor
     private static func partialDeleteTests(_ c: Checks) {
@@ -516,12 +646,13 @@ extension DiskLensTests {
 
         let trash = root + "/.Trashes/\(getuid())"
         let before = scanned(root)           // before the drive has a Trash folder
-        var trashed: [String: String] = [:]
+        var trashed: [String: FileActions.TrashedItem] = [:]
         for name in ["old.bin", "Folder"] {
             switch FileActions.moveToTrash(root + "/" + name) {
-            case .success(let place?):
-                trashed[name] = place
-                c.equal((place as NSString).deletingLastPathComponent, trash, "“\(name)” goes to the drive's own Trash")
+            case .success(let item?):
+                trashed[name] = item
+                c.equal((item.trashed as NSString).deletingLastPathComponent, trash, "“\(name)” goes to the drive's own Trash")
+                c.equal(item.isFolder, name == "Folder", "the drive's Trash keeps the item's kind")
             case .success(nil):
                 c.fail("moving “\(name)” to the Trash didn't say where it went")
             case .failure(let error):
@@ -532,7 +663,7 @@ extension DiskLensTests {
 
         // A scan of the drive keeps what goes to its Trash: a Trash folder it doesn't have is read
         // in, and one it has takes it.
-        if let place = trashed["old.bin"], let before {
+        if let place = trashed["old.bin"]?.trashed, let before {
             if case .below(let parent, let path) = before.arrival(at: place) {
                 c.expect(path.hasPrefix(root + "/.Trashes") && parent.path == (path as NSString).deletingLastPathComponent,
                          "a scan of the drive reads in a Trash folder it doesn't have")
@@ -540,7 +671,7 @@ extension DiskLensTests {
                 c.fail("a scan of the drive has no place for its first Trash")
             }
         }
-        if let place = trashed["Folder"], let after = scanned(root) {
+        if let place = trashed["Folder"]?.trashed, let after = scanned(root) {
             if case .into(let folder) = after.arrival(at: place) {
                 c.equal(folder.path, trash, "a scan of the drive takes what goes to its Trash")
             } else {
@@ -548,20 +679,21 @@ extension DiskLensTests {
             }
         }
 
-        if let place = trashed["old.bin"] {
-            c.expect(FileActions.putBack(place, to: root + "/old.bin") == nil, "a file goes back where it was")
+        if let item = trashed["old.bin"] {
+            c.expect(FileActions.putBack(item) == nil, "a file goes back where it was")
             c.equal((try? fm.attributesOfItem(atPath: root + "/old.bin"))?[.size] as? Int, 200_000, "all of it")
-            c.equal(FileActions.putBack(place, to: root + "/old2.bin")?.localizedDescription,
-                    "“old2.bin” isn't in the Trash any more.", "putting back twice says it's gone from the Trash")
+            c.expect(rename(item.original, root + "/old2.bin") == 0, "the restored file can be renamed")
+            c.equal(FileActions.putBack(item)?.localizedDescription,
+                    "“old.bin” isn't in the Trash any more.", "putting back twice says it's gone from the Trash")
         }
-        if let place = trashed["Folder"] {
+        if let item = trashed["Folder"] {
             fm.createFile(atPath: root + "/Folder", contents: Data("new".utf8))
-            c.equal(FileActions.putBack(place, to: root + "/Folder")?.localizedDescription,
+            c.equal(FileActions.putBack(item)?.localizedDescription,
                     "“Folder” can't be put back: there's already an item with that name where it was.",
                     "nothing new is replaced by what comes back")
-            c.expect(fm.fileExists(atPath: place), "the folder stays in the Trash meanwhile")
+            c.expect(fm.fileExists(atPath: item.trashed), "the folder stays in the Trash meanwhile")
             try? fm.removeItem(atPath: root + "/Folder")
-            c.expect(FileActions.putBack(place, to: root + "/Folder") == nil, "a folder goes back")
+            c.expect(FileActions.putBack(item) == nil, "a folder goes back")
             c.expect(fm.fileExists(atPath: root + "/Folder/inner/b.bin"), "with what was in it")
         }
 

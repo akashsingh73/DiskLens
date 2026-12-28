@@ -162,10 +162,13 @@ final class ScanResult: @unchecked Sendable {
     var unreadableFolders = 0
     var unreadableSamples: [String] = []
     var otherVolumeFolders = 0
-    /// Folders only in the cloud (not downloaded) that haven't been read: they take no space here.
-    var cloudOnlyFolders = 0
-    /// Those folders and where they are, for reading them after the scan.
-    var cloudFolders: [CloudFolder] = []
+    /// Track unread folders by node. Moving a folder into the Trash or back can change every
+    /// path below it. Take a snapshot of the current paths only when handing work to readers.
+    private var cloudNodes: [ObjectIdentifier: Node] = [:]
+    var cloudOnlyFolders: Int { cloudNodes.count }
+    var cloudFolders: [CloudFolder] {
+        cloudNodes.values.map { CloudFolder(path: $0.path, name: $0.name, node: $0) }
+    }
     var hardLinkDuplicates = 0
     var statErrors = 0
     /// False while the scan is still running, and for a scan that was stopped before it finished.
@@ -185,6 +188,7 @@ final class ScanResult: @unchecked Sendable {
         self.rootDevice = rootDevice
         self.topCount = topCount
         self.links = links
+        if root.cloudOnly { cloudNodes[root.id] = root }
     }
 
     /// Adds a part of the scan read later: its file types, ages, largest files and counts.
@@ -207,8 +211,7 @@ final class ScanResult: @unchecked Sendable {
             unreadableSamples.append(sample)
         }
         otherVolumeFolders += stats.otherVolumes
-        cloudOnlyFolders += stats.cloudOnly
-        cloudFolders += stats.cloudFolders
+        for node in stats.cloudFolders { cloudNodes[node.id] = node }
         hardLinkDuplicates += stats.hardLinkDuplicates
         statErrors += stats.statErrors
     }
@@ -263,7 +266,11 @@ final class ScanResult: @unchecked Sendable {
     func fillIn(_ piece: ScanPiece) {
         let wasCloud = piece.placeholder.cloudOnly
         piece.placeholder.adopt(contentsOf: piece.contents)
-        if wasCloud && !piece.placeholder.cloudOnly { cloudOnlyFolders = max(0, cloudOnlyFolders - 1) }
+        if piece.placeholder.cloudOnly {
+            cloudNodes[piece.placeholder.id] = piece.placeholder
+        } else if wasCloud {
+            cloudNodes.removeValue(forKey: piece.placeholder.id)
+        }
         absorb(piece.stats)
     }
 
@@ -281,8 +288,7 @@ final class ScanResult: @unchecked Sendable {
             if node.pending {
                 node.pending = false
                 node.cloudOnly = true
-                cloudOnlyFolders += 1
-                cloudFolders.append(CloudFolder(path: node.path, name: node.name, node: node))
+                cloudNodes[node.id] = node
                 continue
             }
             stack.append(contentsOf: node.children)
@@ -356,6 +362,13 @@ final class ScanResult: @unchecked Sendable {
         guard let parent = node.parent else { return [] }
         parent.removeChild(node)              // from here on, walks through the tree don't see it
         topFiles.removeAll { $0.path.hasPrefix(path + "/") }
+        if !cloudNodes.isEmpty {
+            var stack = [node]
+            while let folder = stack.popLast() {
+                if folder.cloudOnly { cloudNodes.removeValue(forKey: folder.id) }
+                stack.append(contentsOf: folder.children)
+            }
+        }
         hardLinkDuplicates = max(0, hardLinkDuplicates - node.uncountedLinksBelow)
         var freed = files.tally
         let holders = foldersHoldingLinks(to: Set(files.linked.map(\.key)))
@@ -393,11 +406,10 @@ final class ScanResult: @unchecked Sendable {
         return [path, other].first { $0 == rootPath || $0.hasPrefix(prefix) }
     }
 
-    /// The folder at `path` (as the system names it, see `pathInScan`), if the scan has read it.
-    /// Main thread.
-    func readFolder(at path: String) -> Node? {
+    /// Undo can move a cloud placeholder itself, even though it can't put items inside one.
+    func readFolder(at path: String, includingCloud: Bool = false) -> Node? {
         guard let inScan = pathInScan(path), let node = root.descendant(atPath: inScan), node.kind == .directory,
-              !node.pending, !node.cloudOnly, !node.otherVolume else { return nil }
+              !node.pending, (includingCloud || !node.cloudOnly), !node.otherVolume else { return nil }
         return node
     }
 

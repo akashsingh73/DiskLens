@@ -103,10 +103,7 @@ enum ScanEngine {
             guard fetchCloud, job.handedOff else { return }
             let contents = Node(name: job.folder.name, parent: nil)
             contents.cloudOnly = true
-            var acc = ScanAccumulator(topCount: 0)
-            acc.cloudOnly = 1
-            acc.cloudFolders = [job.folder]
-            deliver(ScanPiece(placeholder: job.folder.node, contents: contents, stats: acc))
+            deliver(ScanPiece(placeholder: job.folder.node, contents: contents, stats: ScanAccumulator(topCount: 0)))
         }
         // Threads of their own rather than GCD's shared ones (see `DiskThreads`).
         DiskThreads.run(workers, qos: fetchCloud ? .utility : .userInitiated) { _ in
@@ -135,9 +132,6 @@ enum ScanEngine {
                                progress: progress, now: now, fetchCloud: fetchCloud, split: queue,
                                readLater: readLater)
                     slots?.giveBack(for: progress)
-                    if contents.cloudOnly {
-                        acc.cloudFolders.append(CloudFolder(path: folder.path, name: folder.name, node: folder.node))
-                    }
                     acc.flush(to: progress, currentPath: nil)
                     progress.branchFinished(job.id)
                     if progress.isCancelled {
@@ -245,7 +239,6 @@ enum ScanEngine {
         guard let stream = fts_open(&arguments, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else {
             if CloudFiles.isCloudOnly(errorCode: errno) {
                 root.cloudOnly = true
-                acc.cloudOnly += 1
             } else {
                 root.unreadable = true
                 acc.noteUnreadable(path)
@@ -281,10 +274,7 @@ enum ScanEngine {
                 if dataless { fts_set(stream, entry, FTS_SKIP) }
                 if level == 0 {
                     stack = [root]
-                    if dataless {
-                        root.cloudOnly = true
-                        acc.cloudOnly += 1
-                    }
+                    if dataless { root.cloudOnly = true }
                     continue
                 }
                 if stack.count > level { stack.removeLast(stack.count - level) }
@@ -300,9 +290,7 @@ enum ScanEngine {
                 }
                 if dataless {
                     child.cloudOnly = true
-                    acc.cloudOnly += 1
-                    acc.cloudFolders.append(CloudFolder(path: String(cString: entry.pointee.fts_path),
-                                                        name: child.name, node: child))
+                    acc.cloudFolders.append(child)
                 } else if !sameDisk {
                     child.otherVolume = true          // fts will not descend into it (FTS_XDEV)
                     acc.otherVolumes += 1
@@ -338,10 +326,7 @@ enum ScanEngine {
                 func mark(_ node: Node) {
                     if cloud {
                         node.cloudOnly = true
-                        acc.cloudOnly += 1
-                        if node !== root {
-                            acc.cloudFolders.append(CloudFolder(path: entryPath, name: node.name, node: node))
-                        }
+                        if node !== root { acc.cloudFolders.append(node) }
                     } else {
                         node.unreadable = true
                     }

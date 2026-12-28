@@ -292,9 +292,10 @@ struct DiskLensTests {
                  "scans of the same disk share its readers")
         c.expect(DiskReaders.slots(for: UInt64.max - 1) !== DiskReaders.slots(for: UInt64.max - 2),
                  "scans of different disks don't")
+        let fixturePath = f.root
         let together = ResultSlots<ScanResult>(count: 3)
         DispatchQueue.concurrentPerform(iterations: 3) { index in
-            if case .finished(let result) = ScanEngine.scan(path: f.root, displayName: "Fixture", topCount: 10,
+            if case .finished(let result) = ScanEngine.scan(path: fixturePath, displayName: "Fixture", topCount: 10,
                                                             progress: ScanProgress()) {
                 together.set(index, result)
             }
@@ -342,16 +343,19 @@ struct DiskLensTests {
         c.section("Scans under load")
         // Swift's shared task threads all waiting on the disk (as when several windows wait on a
         // busy drive): scans, which have threads of their own, still finish.
-        let stuck = DispatchSemaphore(value: 0)
+        // A read on an empty pipe blocks until the writer closes, like a stalled disk read.
+        let stalled = Pipe()
         let blockers = ProcessInfo.processInfo.activeProcessorCount * 2
         for _ in 0..<blockers {
-            Task.detached { stuck.wait() }
+            Task.detached { [reader = stalled.fileHandleForReading] in
+                _ = try? reader.read(upToCount: 1)
+            }
         }
         let crowd = 8
         let underLoad = ResultSlots<ScanResult>(count: crowd)
         let crowdStarted = Date()
         DiskThreads.run(crowd) { index in
-            if case .finished(let result) = ScanEngine.scan(path: f.root, displayName: "Fixture", topCount: 10,
+            if case .finished(let result) = ScanEngine.scan(path: fixturePath, displayName: "Fixture", topCount: 10,
                                                             progress: ScanProgress()) {
                 underLoad.set(index, result)
             }
@@ -366,7 +370,7 @@ struct DiskLensTests {
             Task { @MainActor in answered.set(0, await DiskThreads.value { true }) }
         }
         c.expect(runMainLoop(upTo: 5) { answered.all() == [true] }, "work for the disk runs while the task threads are stuck")
-        for _ in 0..<blockers { stuck.signal() }
+        try? stalled.fileHandleForWriting.close()
 
         c.section("Waiting for another window's scan")
         let holding = ScanProgress()
@@ -374,7 +378,7 @@ struct DiskLensTests {
         let waitingScan = ScanProgress()
         let waitingDone = DispatchSemaphore(value: 0)
         DiskThreads.start {
-            _ = ScanEngine.scan(path: f.root, displayName: "Fixture", topCount: 10, progress: waitingScan)
+            _ = ScanEngine.scan(path: fixturePath, displayName: "Fixture", topCount: 10, progress: waitingScan)
             waitingDone.signal()
         }
         var sawWaiting = false
@@ -545,12 +549,11 @@ struct DiskLensTests {
         let full = (allocated: whole.root.allocated, files: whole.root.fileCount, folders: whole.root.folderCount)
         let empty = Node(name: "big", parent: nil)
         empty.cloudOnly = true
-        a.adopt(contentsOf: empty)
-        whole.cloudOnlyFolders += 1
+        whole.fillIn(ScanPiece(placeholder: a, contents: empty, stats: ScanAccumulator(topCount: 0)))
         c.expect(a.cloudOnly && a.ownFileCount == 0, "a placeholder holds nothing yet")
         c.expect(whole.root.allocated < full.allocated, "and the totals leave it out")
         let cloudInbox = ScanInbox()
-        ScanEngine.readCloudFolders([CloudFolder(path: f.root + "/big", name: "big", node: a)],
+        ScanEngine.readCloudFolders(whole.cloudFolders,
                                     rootDevice: whole.rootDevice, links: HardLinkRegistry(), topCount: 10,
                                     now: whole.scanTime, progress: ScanProgress(), deliver: { cloudInbox.add($0) })
         for piece in cloudInbox.takeAll() { whole.fillIn(piece) }

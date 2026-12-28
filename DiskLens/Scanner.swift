@@ -299,9 +299,8 @@ struct ScanAccumulator {
     var unreadable = 0
     var unreadableSamples: [String] = []
     var otherVolumes = 0
-    var cloudOnly = 0
-    /// The folders only in the cloud this part of the scan left unread, to read later.
-    var cloudFolders: [CloudFolder] = []
+    /// Cloud-only subfolders. The branch's own placeholder is handled by `ScanResult.fillIn`.
+    var cloudFolders: [Node] = []
     var hardLinkDuplicates = 0
     var statErrors = 0
     /// Hard-linked files this part of the scan counted first (see `HardLinkRegistry.forget`).
@@ -370,7 +369,6 @@ struct ScanAccumulator {
             unreadableSamples.append(sample)
         }
         otherVolumes += other.otherVolumes
-        cloudOnly += other.cloudOnly
         cloudFolders += other.cloudFolders
         hardLinkDuplicates += other.hardLinkDuplicates
         statErrors += other.statErrors

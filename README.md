@@ -111,7 +111,8 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
   to the Trash (⌘⌫), or delete it immediately, without the Trash (⌥⌘⌫), in the folder tree, Details, the treemap and
   Top Files. Select several in the folder tree, Details or Top Files (⌘-click or ⇧-click) to do it to all of them at
   once. DiskLens always asks first and says how much space that frees; Return never deletes (the Delete button has
-  to be clicked). **Edit ▸ Undo (⌘Z)** puts what went to the Trash back where it was, and DiskLens reads it again.
+  to be clicked). **Edit ▸ Undo (⌘Z)** puts what went to the Trash back where it was. If DiskLens can't verify
+  that the item in the Trash is the one it moved, it leaves the item there and tells you why.
   A drive in `/Volumes` keeps its own Trash on the drive, so what goes there still takes the drive's space until
   the Trash is emptied: for something on a drive, the question says so and offers Delete Immediately instead.
   When the scan holds the Trash (a whole drive, or your home folder), what goes there moves into it in the scan,
@@ -209,15 +210,15 @@ Issues and pull requests are welcome. Before sending a change, run the tests:
 bash test.sh
 ```
 
-It first checks that the code compiles cleanly in the Swift 6 language mode, then builds a small folder tree in a
-temporary folder (hard links, symbolic links, a sparse file, unreadable folders, an old file), scans it, and checks
-the results, including against `du`. It also checks which folders DiskLens refuses to move to the Trash (with a
-lock and a "deny delete" rule on folders of its own), what the questions before moving or deleting say, that a
-scan matches a new one after things go into a Trash it holds, are put back from the Trash or are only partly
-deleted, and, on small exFAT disk
-images it makes with `hdiutil` (skipped where `hdiutil` can't make one), scanning, the drive's own Trash, Undo and
-deleting at once. To compare real folders with `du` too, name them:
-`bash test.sh /Applications`. It needs only the Command Line Tools.
+The script compiles both the app and the tests in Swift 6 language mode with warnings treated as errors.
+It scans a temporary folder tree with hard links, symbolic links, a sparse file, unreadable folders and an old file,
+then compares the results with `du`. It checks deletion safeguards, confirmation messages and scan totals after
+Trash, Undo and partial deletion. It also tests Undo when another item takes the same name in the Trash, and
+uses local folders to check deferred cloud reads after moves and deletions.
+
+The drive tests use small exFAT disk images to check scanning, the drive's own Trash, Undo and immediate deletion.
+They skip if `hdiutil` can't create or mount the images. To compare other folders with `du`, run
+`bash test.sh /Applications` or supply your own paths. Only the Command Line Tools are needed.
 
 A few rules keep DiskLens stable; please keep to them:
 
@@ -249,7 +250,8 @@ A few rules keep DiskLens stable; please keep to them:
 - **Several copies of DiskLens at once** (`open -n`): the scan history and snapshots are changed under a file lock
   (`FileLock`), so copies saving at the same moment keep each other's scans, and each copy shows the others'.
 - **Never wait on the cloud during a scan**: scan and search threads run with cloud fetching turned off
-  (`CloudFiles`).
+  (`CloudFiles`). The scan tracks unread folders by node and gives readers their current paths when a cloud
+  read starts. Removing a branch drops its unread folders from the queue.
 - **Moving several things to the Trash** (or deleting them) updates the scan in a set order (links counted
   elsewhere, then folders, then files), so a file with hard links in several of them stays counted once
   (`AppModel.remove`).

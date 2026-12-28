@@ -35,8 +35,8 @@ for file in DiskLens/*.swift; do
   [[ "$file" == */DiskLensApp.swift ]] || SOURCES+=("$file")
 done
 
-echo "Compiling the tests…"
-if ! xcrun swiftc -swift-version 5 -parse-as-library \
+echo "Compiling the tests in the Swift 6 language mode…"
+if ! xcrun swiftc -swift-version 6 -warnings-as-errors -parse-as-library \
   -sdk "$SDK" -target "$TARGET" -module-name DiskLens \
   -o "$OUT/DiskLensTests" "${SOURCES[@]}" Tests/*.swift > "$OUT/compile.log" 2>&1; then
   cat "$OUT/compile.log"

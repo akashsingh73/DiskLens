@@ -629,13 +629,45 @@ enum FileActions {
         init(_ text: String) { errorDescription = text }
     }
 
-    /// Moves an item to the Trash (never deletes outright): where it is in the Trash now (for
-    /// Undo), or why it couldn't go. Reads the disk, so not on the main thread.
-    nonisolated static func moveToTrash(_ path: String) -> Result<String?, any Error> {
+    /// A Trash name may be used again after an item is removed. Check the link itself, including
+    /// its creation time in case the file system also reuses the inode.
+    fileprivate struct TrashIdentity: Equatable, Sendable {
+        let key: FileKey
+        let kind: mode_t
+        let createdSeconds: Int
+        let createdNanoseconds: Int
+
+        init(_ st: stat) {
+            key = FileFacts(st).key
+            kind = st.st_mode & S_IFMT
+            createdSeconds = st.st_birthtimespec.tv_sec
+            createdNanoseconds = st.st_birthtimespec.tv_nsec
+        }
+    }
+
+    struct TrashedItem: Sendable {
+        let original: String
+        let trashed: String
+        fileprivate let identity: TrashIdentity?
+        var isFolder: Bool { identity?.kind == S_IFDIR }
+
+        /// Capture the identity at the destination, since a move can change a file's ID on exFAT.
+        /// Keep the path for the scan even if we can't verify the item for Undo.
+        init(original: String, trashed: String) {
+            self.original = original
+            self.trashed = trashed
+            var st = stat()
+            identity = lstat(trashed, &st) == 0 ? TrashIdentity(st) : nil
+        }
+    }
+
+    /// Moves an item to the Trash and records it for Undo if macOS returns its new path.
+    /// Reads the disk, so not on the main thread.
+    nonisolated static func moveToTrash(_ path: String) -> Result<TrashedItem?, any Error> {
         do {
             var trashed: NSURL?
             try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: &trashed)
-            return .success(trashed?.path)
+            return .success((trashed?.path).map { TrashedItem(original: path, trashed: $0) })
         } catch {
             Log.files.error("Couldn't move to Trash: \(path, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return .failure(error)
@@ -657,17 +689,24 @@ enum FileActions {
 
     /// Moves an item back from the Trash to where it was (Undo); why not, if it can't. Reads the
     /// disk, so not on the main thread.
-    nonisolated static func putBack(_ trashed: String, to original: String) -> (any Error)? {
+    nonisolated static func putBack(_ item: TrashedItem) -> (any Error)? {
+        let original = item.original
         let name = (original as NSString).lastPathComponent
         var st = stat()
         if lstat(original, &st) == 0 {
             return Failure("“\(name)” can't be put back: there's already an item with that name where it was.")
         }
-        guard lstat(trashed, &st) == 0 else {
+        guard let expected = item.identity else {
+            return Failure("DiskLens couldn't verify the identity of “\(name)”. Check the Trash in Finder.")
+        }
+        guard lstat(item.trashed, &st) == 0 else {
             return Failure("“\(name)” isn't in the Trash any more.")
         }
+        guard TrashIdentity(st) == expected else {
+            return Failure("A different item now uses the Trash name for “\(name)”. DiskLens left it in the Trash.")
+        }
         do {
-            try FileManager.default.moveItem(atPath: trashed, toPath: original)
+            try FileManager.default.moveItem(atPath: item.trashed, toPath: original)
             return nil
         } catch {
             Log.files.error("Couldn't put back: \(original, privacy: .public): \(error.localizedDescription, privacy: .public)")
