@@ -1173,48 +1173,58 @@ private struct LibraryCompare: View {
                     Text("No files match this comparison filter.")
                         .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ScrollView([.vertical, .horizontal]) {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            HStack(spacing: 12) {
-                                Text("Status").frame(width: 128, alignment: .leading)
-                                Text("Path").frame(minWidth: 260, maxWidth: .infinity, alignment: .leading)
-                                ForEach(selectedSources) { s in
-                                    Text(s.name).lineLimit(1).truncationMode(.middle)
-                                        .frame(width: 108, alignment: .trailing)
-                                }
-                            }
-                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                            .padding(.vertical, 6).padding(.horizontal, 6)
-                            ForEach(r.rows) { row in
-                                Divider()
+                    GeometryReader { proxy in
+                        let columnsWidth = CGFloat(selectedSources.count) * 120 + 168
+                        let pathWidth = max(300, proxy.size.width - columnsWidth - 40)
+                        ScrollView([.vertical, .horizontal]) {
+                            LazyVStack(alignment: .leading, spacing: 0) {
                                 HStack(spacing: 12) {
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(row.status.label)
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(color(row.status))
-                                        Text("\(row.presentCount)/\(row.totalCount) drives")
-                                            .font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                    .frame(width: 128, alignment: .leading)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(row.path).lineLimit(1).truncationMode(.middle)
-                                        if row.verifiedMatch {
-                                            Text("Verified SHA-256 match").font(.caption).foregroundStyle(.green)
-                                        }
-                                    }
-                                    .frame(minWidth: 260, maxWidth: .infinity, alignment: .leading)
-                                    .help(row.path)
-                                    ForEach(Array(row.cells.enumerated()), id: \.offset) { _, cell in
-                                        Text(cell.size.map(bytes) ?? "Missing")
-                                            .font(.callout)
-                                            .foregroundStyle(cell.size == nil ? Color.orange : Color.primary)
-                                            .monospacedDigit()
+                                    Text("Status").frame(width: 128, alignment: .leading)
+                                    Text("Path").frame(width: pathWidth, alignment: .leading)
+                                    ForEach(selectedSources) { s in
+                                        Text(s.name).lineLimit(1).truncationMode(.middle)
                                             .frame(width: 108, alignment: .trailing)
                                     }
-                                }.padding(.vertical, 8).padding(.horizontal, 6)
+                                }
+                                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                .padding(.vertical, 6).padding(.horizontal, 6)
+                                ForEach(r.rows) { row in
+                                    let hashConflict =
+                                        row.status == .changed
+                                        && Set(row.cells.map(\.hash).filter { !$0.isEmpty }).count > 1
+                                    Divider()
+                                    HStack(spacing: 12) {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(row.status.label)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(color(row.status))
+                                            Text("\(row.presentCount)/\(row.totalCount) drives")
+                                                .font(.caption2).foregroundStyle(.secondary)
+                                        }
+                                        .frame(width: 128, alignment: .leading)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(row.path).lineLimit(1).truncationMode(.middle)
+                                            if row.verifiedMatch {
+                                                Text("Verified SHA-256 match").font(.caption).foregroundStyle(.green)
+                                            } else if hashConflict {
+                                                Text("SHA-256 checksums differ").font(.caption).foregroundStyle(.red)
+                                            }
+                                        }
+                                        .frame(width: pathWidth, alignment: .leading)
+                                        .help(row.path)
+                                        ForEach(Array(row.cells.enumerated()), id: \.offset) { _, cell in
+                                            Text(cell.size.map(bytes) ?? "Missing")
+                                                .font(.callout)
+                                                .foregroundStyle(cell.size == nil ? Color.orange : Color.primary)
+                                                .monospacedDigit()
+                                                .frame(width: 108, alignment: .trailing)
+                                        }
+                                    }.padding(.vertical, 8).padding(.horizontal, 6)
+                                }
                             }
-                        }
-                    }.id(model.query.offset)
+                            .frame(minWidth: proxy.size.width, alignment: .leading)
+                        }.id(model.query.offset)
+                    }
                 }
             }
         }
@@ -1223,7 +1233,7 @@ private struct LibraryCompare: View {
     private func color(_ status: LibraryCompareRow.Status) -> Color {
         switch status {
         case .onlyOne: .orange
-        case .missingSome: .yellow
+        case .missingSome: Color(red: 0.68, green: 0.45, blue: 0.0)
         case .changed: .red
         case .same: .green
         }

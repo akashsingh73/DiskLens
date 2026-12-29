@@ -56,6 +56,10 @@ See the [Library guide](Library/README.md) for account setup, coverage limits, e
 inventory exchange between computers, and the meaning of each total, or [docs/TODO.md](docs/TODO.md)
 for pending Windows, Linux, and Go verification items.
 
+![Library Overview showing saved drives, cloud accounts, and combined totals](docs/library-overview.jpg)
+
+![Multi-drive Compare showing 3 drives side by side with missing and differing files](docs/library-compare.jpg)
+
 ## Install
 
 Packaged builds include the cloud connector. For a new build from source, either install
@@ -352,6 +356,7 @@ A few rules keep DiskLens stable; please keep to them:
 | `DiskLens/Library*.swift`, `Library/*.sql` | Persistent drive and cloud inventories, shared SQL (schema `v2`, reports, migration), search, checksums, multi-drive Compare, encrypted snapshots and maintenance |
 | `Cloud/` | Optional Go OAuth metadata connector (`login`, `list`, `delta`, `forget`) for Google Drive and OneDrive |
 | `docs/TODO.md` | Pending verification and parity checklist for Windows, Linux, Go, and optional CI |
+| `docs/*.jpg` | README screenshots of Treemap, Chart, Library Overview, Footprint, and multi-drive Compare |
 | `DiskLens/Node.swift`, `ScanTypes.swift` | The folder tree and scan statistics |
 | `DiskLens/TreeOutline.swift` | The folder tree with size bars (AppKit outline view) |
 | `DiskLens/Navigation.swift` | The command bar (scan, back, forward, up, size mode, search) and the clickable path bar |

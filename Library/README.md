@@ -6,6 +6,8 @@ have at least one saved source, it starts on **Library → Overview** (configura
 in the same window. Switch while work is running and return to the same scan or filtered inventory.
 Every window has its own scan and search. They share the saved catalogue.
 
+![DiskLens Library Overview with saved drives and a connected cloud account](../docs/library-overview.jpg)
+
 **Scan once to save a drive.** Choose **Scan Drive or Folder** and select the root of the drive.
 DiskLens captures names, paths, dates and sizes as it scans. When **View Inventory** appears,
 the listing is saved on this computer. Click it to browse files or disconnect the drive and search
@@ -43,6 +45,8 @@ complete set of snapshots. **Export CSV** on the parent includes matching files 
 4. Open **Footprint**. Start with the largest folders.
    A source's Project field groups its folders under one name. If blank, each top-level folder is a
    project. On macOS expand a group to assign individual folders across drives to one project.
+
+![Footprint grouped by project across local drives and cloud storage](../docs/library-footprint.jpg)
 5. Search **Inventory** by name or path. Spaces separate search terms. Use **Browse**
    on macOS or double-click a folder on Windows and Linux to limit the results to its subtree.
    Copying a path works offline. Select the source to see when its inventory was last refreshed.
@@ -53,6 +57,8 @@ complete set of snapshots. **Export CSV** on the parent includes matching files 
    **Only on 1 drive**, **Missing from some**, **Different**, and **Matching all** paths (with
    per-drive missing/unique counts and **Export Diff CSV**). Comparison prefers verified SHA-256
    checksums when available and falls back to size + modified time.
+
+![Multi-drive Compare matrix highlighting missing files and checksum differences](../docs/library-compare.jpg)
 
 ## Connect multiple Google Drive and OneDrive accounts
 
