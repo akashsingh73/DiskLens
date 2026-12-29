@@ -91,7 +91,17 @@ final class LibraryModel: ObservableObject {
             switch result {
             case .success(let value):
                 snapshot = value
-                if !query.source.isEmpty && selection == nil { show(.overview) } else { loadRows() }
+                let validIDs = Set(value.sources.map(\.id))
+                if query.page == .compare && query.compareSources.contains(where: { !validIDs.contains($0) }) {
+                    var q = query
+                    q.compareSources.removeAll { !validIDs.contains($0) }
+                    q.offset = 0
+                    query = q
+                } else if !query.source.isEmpty && selection == nil {
+                    show(.overview)
+                } else {
+                    loadRows()
+                }
             case .failure(let problem): error = problem.localizedDescription
             }
         }

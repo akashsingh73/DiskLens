@@ -305,7 +305,7 @@ struct LibraryView: View {
                 }
                 .disabled(model.busy || model.eligible.isEmpty)
             }
-            if let s = model.selection {
+            if let s = model.selection, model.query.page != .compare {
                 Picker("Report", selection: Binding(get: { model.query.page }, set: { model.show($0, source: s.id) })) {
                     ForEach(LibraryPage.allCases.filter { $0 != .overview && $0 != .compare }) {
                         Text($0.rawValue).tag($0)
@@ -1018,147 +1018,209 @@ private struct LibraryCompare: View {
     @ObservedObject var model: LibraryModel
 
     private var sources: [LibrarySource] { model.snapshot.sources }
+    private var selectedIDs: [String] { model.query.effectiveCompareSources }
+
+    private func toggle(_ id: String) {
+        var q = model.query
+        var ids = q.effectiveCompareSources
+        if let idx = ids.firstIndex(of: id) {
+            ids.remove(at: idx)
+        } else {
+            ids.append(id)
+        }
+        q.compareSources = ids
+        q.source = ""
+        q.compareSource = ""
+        if ids.count < 3 && q.compareFilter == 2 { q.compareFilter = 0 }
+        q.offset = 0
+        model.query = q
+    }
+
+    private func setSources(_ ids: [String]) {
+        var q = model.query
+        q.compareSources = ids
+        q.source = ""
+        q.compareSource = ""
+        if ids.count < 3 && q.compareFilter == 2 { q.compareFilter = 0 }
+        q.offset = 0
+        model.query = q
+    }
 
     var body: some View {
         let r = model.compareReport
-        HStack(spacing: 10) {
-            Picker(
-                "Left source",
-                selection: Binding(
-                    get: { model.query.source },
-                    set: { value in
-                        var q = model.query
-                        q.source = value
-                        q.offset = 0
-                        model.query = q
-                    })
-            ) {
-                Text("Select source A").tag("")
-                ForEach(sources) { s in Text(s.name).tag(s.id) }
-            }.frame(maxWidth: 240)
-            Button {
-                var q = model.query
-                let swap = q.source
-                q.source = q.compareSource
-                q.compareSource = swap
-                q.offset = 0
-                model.query = q
-            } label: {
-                Image(systemName: "arrow.left.arrow.right")
-            }.help("Swap left and right sources")
-                .disabled(model.query.source.isEmpty && model.query.compareSource.isEmpty)
-            Picker(
-                "Right source",
-                selection: Binding(
-                    get: { model.query.compareSource },
-                    set: { value in
-                        var q = model.query
-                        q.compareSource = value
-                        q.offset = 0
-                        model.query = q
-                    })
-            ) {
-                Text("Select source B").tag("")
-                ForEach(sources) { s in Text(s.name).tag(s.id) }
-            }.frame(maxWidth: 240)
-            Spacer()
-            Button {
-                model.exportCompareCSV()
-            } label: {
-                Label("Export Diff CSV", systemImage: "square.and.arrow.up")
-            }
-            .disabled(model.busy || model.reading || model.query.source.isEmpty || model.query.compareSource.isEmpty
-                      || model.query.source == model.query.compareSource)
-        }
-        if model.query.source.isEmpty || model.query.compareSource.isEmpty {
-            VStack(spacing: 10) {
-                Image(systemName: "arrow.left.arrow.right").font(.largeTitle).foregroundStyle(.secondary)
-                Text("Choose two sources to compare by relative path.").font(.headline)
-                Text("Works offline. Uses verified SHA-256 when both sides have hashes, or size and modified time.")
-                    .foregroundStyle(.secondary)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if model.query.source == model.query.compareSource {
-            Text("Choose two different sources to compare.")
-                .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            HStack(spacing: 24) {
-                stat("Only on left", "\(SizeFormat.count(Int(r.onlyLeftCount), "file")) · \(bytes(r.onlyLeftBytes))")
-                stat("Only on right", "\(SizeFormat.count(Int(r.onlyRightCount), "file")) · \(bytes(r.onlyRightBytes))")
-                stat("Different", "\(SizeFormat.count(Int(r.changedCount), "file")) · \(bytes(r.changedBytes))")
-                stat("Matching", "\(SizeFormat.count(Int(r.sameCount), "file")) · \(bytes(r.sameBytes))")
-                Spacer()
-            }.card()
-            HStack {
-                Picker(
-                    "Show",
-                    selection: Binding(
-                        get: { model.query.compareFilter },
-                        set: { value in
-                            var q = model.query
-                            q.compareFilter = value
-                            q.offset = 0
-                            model.query = q
-                        })
-                ) {
-                    Text("All differences").tag(0)
-                    Text("Only on left").tag(1)
-                    Text("Only on right").tag(2)
-                    Text("Different").tag(3)
-                    Text("Matching").tag(4)
-                }.labelsHidden().fixedSize()
-                Spacer()
-                if model.reading {
-                    ProgressView().controlSize(.small)
-                } else if !r.rows.isEmpty {
-                    Text("\(model.query.offset + 1)–\(model.query.offset + r.rows.count)")
-                        .foregroundStyle(.secondary).monospacedDigit()
-                }
-                Button {
-                    model.query.offset -= LibraryQuery.limit
-                } label: {
-                    Image(systemName: "chevron.left")
-                }.disabled(model.query.offset == 0 || model.reading)
-                Button {
-                    model.query.offset += LibraryQuery.limit
-                } label: {
-                    Image(systemName: "chevron.right")
-                }.disabled(!r.more || model.reading)
-            }
-            if r.rows.isEmpty && !model.reading {
-                Text("No files match this comparison filter.")
-                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(r.rows) { row in
-                            Divider()
-                            HStack(spacing: 12) {
-                                Text(row.status.label)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(color(row.status))
-                                    .frame(width: 96, alignment: .leading)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(row.path).lineLimit(1).truncationMode(.middle)
-                                    if row.verifiedMatch {
-                                        Text("Verified SHA-256 match").font(.caption).foregroundStyle(.green)
-                                    }
-                                }.frame(maxWidth: .infinity, alignment: .leading).help(row.path)
-                                Text(row.leftSize.map(bytes) ?? "—")
-                                    .monospacedDigit().frame(width: 92, alignment: .trailing)
-                                Text(row.rightSize.map(bytes) ?? "—")
-                                    .monospacedDigit().frame(width: 92, alignment: .trailing)
-                            }.padding(.vertical, 8).padding(.horizontal, 6)
+        let selected = selectedIDs
+        let selectedSources = selected.compactMap { id in sources.first(where: { $0.id == id }) }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Drives:").font(.callout).foregroundStyle(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(sources) { s in
+                            let active = selected.contains(s.id)
+                            Button {
+                                toggle(s.id)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                                    Text(s.name).lineLimit(1)
+                                }
+                                .font(.callout)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(
+                                    Capsule().fill(
+                                        active ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06)))
+                            }
+                            .buttonStyle(.plain)
+                            .help(s.location + " · " + s.status)
                         }
                     }
-                }.id(model.query.offset)
+                }
+                if sources.count >= 2 && selected.count < sources.count {
+                    Button("Select all") { setSources(sources.map(\.id)) }.buttonStyle(.link)
+                }
+                if selected.count == 2 {
+                    Button {
+                        setSources([selected[1], selected[0]])
+                    } label: {
+                        Image(systemName: "arrow.left.arrow.right")
+                    }.help("Swap drive order")
+                }
+                if !selected.isEmpty {
+                    Button("Clear") { setSources([]) }.buttonStyle(.link)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    model.exportCompareCSV()
+                } label: {
+                    Label("Export Diff CSV", systemImage: "square.and.arrow.up")
+                }
+                .disabled(model.busy || model.reading || selected.count < 2)
+            }
+            if selected.count < 2 {
+                VStack(spacing: 10) {
+                    Image(systemName: "arrow.left.arrow.right").font(.largeTitle).foregroundStyle(.secondary)
+                    Text("Select 2 or more drives to compare by relative path.").font(.headline)
+                    Text("Works offline. Compares SHA-256 checksums when available, or size and modified time.")
+                        .foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 22) {
+                        stat("Only on 1 drive", "\(SizeFormat.count(Int(r.onlyOneCount), "file")) · \(bytes(r.onlyOneBytes))")
+                        if selected.count >= 3 {
+                            stat("Missing from some", "\(SizeFormat.count(Int(r.missingSomeCount), "file")) · \(bytes(r.missingSomeBytes))")
+                        }
+                        stat("Different", "\(SizeFormat.count(Int(r.changedCount), "file")) · \(bytes(r.changedBytes))")
+                        stat("Matching all", "\(SizeFormat.count(Int(r.sameCount), "file")) · \(bytes(r.sameBytes))")
+                        Spacer()
+                    }
+                    if !selectedSources.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 14) {
+                                ForEach(selectedSources) { s in
+                                    let missing = r.missingBySource[s.id] ?? 0
+                                    let unique = r.uniqueBySource[s.id] ?? 0
+                                    Text("\(s.name): \(missing) missing · \(unique) unique")
+                                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                                }
+                            }
+                        }
+                    }
+                }.card()
+                HStack {
+                    Picker(
+                        "Show",
+                        selection: Binding(
+                            get: { model.query.compareFilter },
+                            set: { value in
+                                var q = model.query
+                                q.compareFilter = value
+                                q.offset = 0
+                                model.query = q
+                            })
+                    ) {
+                        Text("All differences").tag(0)
+                        Text("Only on 1 drive").tag(1)
+                        if selected.count >= 3 {
+                            Text("Missing from some").tag(2)
+                        }
+                        Text("Different").tag(3)
+                        Text("Matching all").tag(4)
+                    }.labelsHidden().fixedSize()
+                    Spacer()
+                    if model.reading {
+                        ProgressView().controlSize(.small)
+                    } else if !r.rows.isEmpty {
+                        Text("\(model.query.offset + 1)–\(model.query.offset + r.rows.count) of \(r.totalMatches.formatted())")
+                            .foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    Button {
+                        model.query.offset = max(0, model.query.offset - LibraryQuery.limit)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                    }.disabled(model.query.offset == 0 || model.reading)
+                    Button {
+                        model.query.offset += LibraryQuery.limit
+                    } label: {
+                        Image(systemName: "chevron.right")
+                    }.disabled(!r.more || model.reading)
+                }
+                if r.rows.isEmpty && !model.reading {
+                    Text("No files match this comparison filter.")
+                        .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView([.vertical, .horizontal]) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 12) {
+                                Text("Status").frame(width: 128, alignment: .leading)
+                                Text("Path").frame(minWidth: 260, maxWidth: .infinity, alignment: .leading)
+                                ForEach(selectedSources) { s in
+                                    Text(s.name).lineLimit(1).truncationMode(.middle)
+                                        .frame(width: 108, alignment: .trailing)
+                                }
+                            }
+                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            .padding(.vertical, 6).padding(.horizontal, 6)
+                            ForEach(r.rows) { row in
+                                Divider()
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(row.status.label)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(color(row.status))
+                                        Text("\(row.presentCount)/\(row.totalCount) drives")
+                                            .font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    .frame(width: 128, alignment: .leading)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(row.path).lineLimit(1).truncationMode(.middle)
+                                        if row.verifiedMatch {
+                                            Text("Verified SHA-256 match").font(.caption).foregroundStyle(.green)
+                                        }
+                                    }
+                                    .frame(minWidth: 260, maxWidth: .infinity, alignment: .leading)
+                                    .help(row.path)
+                                    ForEach(Array(row.cells.enumerated()), id: \.offset) { _, cell in
+                                        Text(cell.size.map(bytes) ?? "Missing")
+                                            .font(.callout)
+                                            .foregroundStyle(cell.size == nil ? Color.orange : Color.primary)
+                                            .monospacedDigit()
+                                            .frame(width: 108, alignment: .trailing)
+                                    }
+                                }.padding(.vertical, 8).padding(.horizontal, 6)
+                            }
+                        }
+                    }.id(model.query.offset)
+                }
             }
         }
     }
 
     private func color(_ status: LibraryCompareRow.Status) -> Color {
         switch status {
-        case .onlyLeft: .orange
-        case .onlyRight: .blue
+        case .onlyOne: .orange
+        case .missingSome: .yellow
         case .changed: .red
         case .same: .green
         }
