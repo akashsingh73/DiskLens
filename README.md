@@ -39,12 +39,22 @@ at the top left while you work.
 3. Choose **Add Cloud** and sign in with Google Drive or OneDrive. Repeat for each account.
    The bundled connector maps the default drive automatically. See the guide if Google requires
    a separate desktop client. Synced folders and existing rclone remotes are also supported.
-4. Open **Inventory** to search offline, click a filename for exact bytes or **Export CSV**
-   to save every matching row. **Verify** reads local files on request. **Duplicates**
-   shows matching contents and **Protection** highlights files without a confirmed second disk.
+4. Open **Inventory** to search offline with filters (**Min size**, **Age**, **Extension** including
+   `*.raw`, and **Verified** sort order), click a filename for exact bytes, or **Export CSV** to save
+   every matching row (overwriting cleanly when confirmed).
+5. Open **Compare** to check **2 or more drives** side by side by relative path—even offline. Toggle
+   drive chips, inspect per-drive missing/unique counts, filter by **Only on 1 drive**, **Missing from
+   some**, **Different**, or **Matching all**, and export a matrix **Diff CSV**.
+6. Run **Verify** on connected sources (choose **Possible duplicates with matching sizes** for fast
+   head/middle/tail sampling before full SHA-256 on large files, **All unchecked files**, or **Recheck
+   every file**). **Duplicates** shows matching contents, and **Protection** highlights files without
+   a confirmed second disk.
+7. Use **More → Catalogue maintenance…** to inspect database and WAL sizes, check SQLite and FTS5
+   search-index integrity, and compact with **VACUUM**.
 
-See the [Library guide](Library/README.md) for account setup, coverage limits, offline inventory
-exchange between computers and the meaning of each total.
+See the [Library guide](Library/README.md) for account setup, coverage limits, encrypted `.disklens`
+inventory exchange between computers, and the meaning of each total, or [docs/TODO.md](docs/TODO.md)
+for pending Windows, Linux, and Go verification items.
 
 ## Install
 
@@ -224,7 +234,8 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
   domain `local.disklens.app`.
 - Library automatically stores the metadata of scanned files, including paths, timestamps, source labels, size history and
   optional checksums in `~/Library/Application Support/DiskLens/Library`. Use **Remove from Library**
-  to forget one source. Keep exported `.disklens` inventories private.
+  to forget one source. Plain `.disklens` snapshots are readable metadata; on macOS you can optionally
+  encrypt exported `.disklens` snapshots with a passphrase (**AES-256-GCM**). Keep exports private.
 
 ## Uninstall
 
@@ -261,7 +272,10 @@ The script compiles both the app and the tests in Swift 6 language mode with war
 It scans a temporary folder tree with hard links, symbolic links, a sparse file, unreadable folders and an old file,
 then compares the results with `du`. It checks deletion safeguards, confirmation messages and scan totals after
 Trash, Undo and partial deletion. It also tests Undo when another item takes the same name in the Trash, and
-uses local folders to check deferred cloud reads after moves and deletions.
+uses local folders to check deferred cloud reads after moves and deletions. For Library, it covers schema
+`v1 → v2` migration, materialized hard-link ownership, partial-hash Verify pre-filtering, multi-drive Compare
+and matrix CSV export, Inventory filters, AES-256-GCM encrypted `.disklens` round-trips, atomic overwrites,
+and SQLite/FTS5 integrity checks.
 
 The drive tests use small exFAT disk images to check scanning, the drive's own Trash, Undo and immediate deletion.
 They skip if `hdiutil` can't create or mount the images. To compare other folders with `du`, run
@@ -333,9 +347,11 @@ A few rules keep DiskLens stable; please keep to them:
 | File | What it does |
 | --- | --- |
 | `build.sh`, `test.sh` | Build (and install) the app, numbered as in the Xcode project; run the tests |
-| `Tests/DiskLensTests.swift`, `TrashTests.swift`, `RemovalTests.swift`, `ExFATTests.swift` | The tests; what can be moved to the Trash, and several things at once; the questions asked, Undo, deleting at once and a drive's Trash; an exFAT disk image |
+| `Tests/DiskLensTests.swift`, `TrashTests.swift`, `RemovalTests.swift`, `ExFATTests.swift`, `LibraryTests.swift` | The tests; Trash safeguards and Undo; Drive Trash and Delete Immediately; exFAT disk images; Library, migrations, Verify pre-filter, Compare, filters, encrypted exports and maintenance |
 | `DiskLens/ScanEngine.swift`, `Scanner.swift` | The scanner: reads the folder itself, then the folders in it in parallel with `fts` |
-| `DiskLens/Library*.swift`, `Library/*.sql` | Persistent drive and cloud inventories, search, checksums, reports and inventory exchange |
+| `DiskLens/Library*.swift`, `Library/*.sql` | Persistent drive and cloud inventories, shared SQL (schema `v2`, reports, migration), search, checksums, multi-drive Compare, encrypted snapshots and maintenance |
+| `Cloud/` | Optional Go OAuth metadata connector (`login`, `list`, `delta`, `forget`) for Google Drive and OneDrive |
+| `docs/TODO.md` | Pending verification and parity checklist for Windows, Linux, Go, and optional CI |
 | `DiskLens/Node.swift`, `ScanTypes.swift` | The folder tree and scan statistics |
 | `DiskLens/TreeOutline.swift` | The folder tree with size bars (AppKit outline view) |
 | `DiskLens/Navigation.swift` | The command bar (scan, back, forward, up, size mode, search) and the clickable path bar |

@@ -49,24 +49,32 @@ a scan runs. Ctrl+F searches the active view. Double-click a saved source on Ove
 inventory, then choose **Scan Now** to inspect the connected drive. **Update Index** refreshes its listing.
 
 Choose **Scan Drive or Folder** for a local folder, an entire drive or a synced Google Drive
-or OneDrive folder. For direct login, choose **Add Cloud**, sign in with Google Drive or
-OneDrive in your browser and repeat for each account. The bundled connector adds the default
-drive automatically. Use a desktop with an unlocked keyring or Windows Credential Manager.
-If Google blocks the retiring shared client, use **Use Google desktop client** to import a
-desktop OAuth JSON once. Existing rclone connections are optional.
+or OneDrive folder. For direct login, choose **Add Cloud**, sign in with OneDrive (no extra setup)
+or Google Drive (custom desktop client recommended) in your browser and repeat for each account.
+The bundled connector adds the default drive automatically. Use a desktop with an unlocked keyring
+or Windows Credential Manager. If Google blocks the retiring shared client (or returns a client/grant
+error), use **Use Google desktop client** to import a desktop OAuth JSON once. Existing rclone
+connections are optional.
 
 Use **Footprint** to compare folders and **Inventory** to search across drives. Double-click a
 folder to browse or a file for exact sizes and a copyable path. **Export CSV** saves every matching
 row, including subsequent pages. Select an individual source to rescan or verify.
-**Verify** reads unchecked local files for SHA-256 matches. Use the same physical disk ID for
-volumes on one device. **Protection** includes unchecked files and treats unlabelled copies as
-unconfirmed. Keep essential backups even when **Duplicates** shows matches.
+**Verify** offers the same three modes as macOS (**Possible duplicates with matching sizes**,
+**All unchecked files**, and **Recheck every file**), filtering out hard links to the same inode when
+checking duplicate candidates. Use the same physical disk ID for volumes on one device.
+**Protection** shows unverified/unlabelled counts and treats unlabelled copies as unconfirmed.
+Keep essential backups even when **Duplicates** shows matches.
 
-**More** exports and imports private `.disklens` snapshots. They contain paths, sizes,
-timestamps and any checksums. See the [Library guide](../Library/README.md) for limitations.
+**More** exports (atomically overwriting when confirmed) and imports private `.disklens` snapshots
+containing paths, sizes, timestamps and any checksums. Encrypted `DISKLENS-ENC-1` snapshots exported
+from macOS are detected cleanly with a message to decrypt or re-export unencrypted. See the
+[Library guide](../Library/README.md) for limitations and [docs/TODO.md](../docs/TODO.md) for
+pending Windows/Linux build checks and parity items (FTS5 search, multi-drive Compare, filters, and
+maintenance).
 In an extracted build, open the included `Library.md` file.
 The SQLite database lives under the user's Qt application data directory in
-`Library/catalogue.sqlite`. Use **Remove from Library** to forget a source. Clearing scan history
+`Library/catalogue.sqlite` (automatically upgraded from schema `v1` to `v2` with materialized
+hard-link ownership and shared `reports.sql`). Use **Remove from Library** to forget a source. Clearing scan history
 leaves Library intact. A scan writes a private staging file under Library while the scanner
 reads directories. A background task publishes its metadata without walking the disk again.
 Wait for **View Inventory** before disconnecting the drive. The temporary directory is removed
