@@ -11,10 +11,13 @@ release by setting `DISKLENS_CLOUD_HELPER` to its absolute path (matching the ta
 and architecture). The Mac helper goes in Contents/MacOS and the Qt helper goes beside
 the app. Include the third-party notices when distributing.
 
-Each invocation handles one of three operations. Login runs the rclone OAuth flow with
+Each invocation handles one of four operations. Login runs the rclone OAuth flow with
 PKCE, requests account selection, identifies the user or drive, and returns only a display
 name, provider and stable account key. List verifies identity before streaming a JSON array
-of metadata. Forget removes a local connection. The GUI passes no OAuth token as an
+of metadata. Delta (`delta <id> [--include-shared]`) uses Google `changes.list` or
+Microsoft Graph `/delta` with encrypted change tokens stored inside the connection file
+(falling back cleanly to a full listing on first sync or HTTP 410 token expiry), and
+optionally enumerates Google Shared Drives. Forget removes a local connection. The GUI passes no OAuth token as an
 argument. Keys are generated through the OS random source and kept in the platform keyring.
 Credential files use Go's AES-GCM implementation with random nonces and the account key as
 associated data. If saving a new connection fails, its newly created key is rolled back;

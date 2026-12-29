@@ -17,49 +17,62 @@ const graph = "https://graph.microsoft.com/v1.0"
 
 var errAuth = errors.New("authorization required")
 var errIncomplete = errors.New("incomplete metadata")
+var errDeltaReset = errors.New("delta token expired")
 
 // Follow only provider pages. In particular never forward a bearer token to
 // an arbitrary URL returned in an item or a next-page field.
 func get(ctx context.Context, c *http.Client, address string, into any) error {
+	status, err := getWithStatus(ctx, c, address, into)
+	if err == nil && status == http.StatusGone {
+		return errDeltaReset
+	}
+	return err
+}
+
+func getWithStatus(ctx context.Context, c *http.Client, address string, into any) (int, error) {
 	u, err := url.Parse(address)
 	if err != nil || u.Scheme != "https" || u.User != nil ||
 		!(u.Host == "www.googleapis.com" && strings.HasPrefix(u.Path, "/drive/v3/") ||
 			u.Host == "graph.microsoft.com" && strings.HasPrefix(u.Path, "/v1.0/")) {
-		return errIncomplete
+		return 0, errIncomplete
 	}
 	for attempt := 0; attempt < 5; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, "GET", address, nil)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		resp, err := c.Do(req)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		if resp.StatusCode == 200 {
+		if resp.StatusCode == http.StatusOK {
 			err = json.NewDecoder(resp.Body).Decode(into)
 			resp.Body.Close()
-			return err
+			return http.StatusOK, err
 		}
+		code := resp.StatusCode
 		resp.Body.Close()
-		if resp.StatusCode == 401 || resp.StatusCode == 403 {
-			return errAuth
+		if code == http.StatusGone {
+			return code, nil
 		}
-		if resp.StatusCode != 429 && resp.StatusCode < 500 {
-			return errIncomplete
+		if code == http.StatusUnauthorized || code == http.StatusForbidden {
+			return code, errAuth
+		}
+		if code != http.StatusTooManyRequests && code < 500 {
+			return code, errIncomplete
 		}
 		delay, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
 		if delay > 90 || attempt == 4 {
-			return errIncomplete
+			return code, errIncomplete
 		}
 		delay = max(delay, 1<<attempt)
 		select {
 		case <-time.After(time.Duration(delay) * time.Second):
 		case <-ctx.Done():
-			return ctx.Err()
+			return code, ctx.Err()
 		}
 	}
-	return errIncomplete
+	return 0, errIncomplete
 }
 
 func identify(ctx context.Context, c *http.Client, provider string) (account, error) {
@@ -106,7 +119,20 @@ type folder struct{ id, path string }
 // Page a single directory at a time. IDs, rather than rendered names, drive
 // traversal so two same-named Google folders can both be explored.
 func inventory(ctx context.Context, c *http.Client, provider string, checkpoint func() error, emit func(item) error) error {
+	return inventoryWithOptions(ctx, c, provider, false, checkpoint, emit)
+}
+
+func inventoryWithOptions(ctx context.Context, c *http.Client, provider string, includeShared bool, checkpoint func() error, emit func(item) error) error {
 	stack := []folder{{id: "root"}}
+	if provider == "drive" && includeShared {
+		drives, err := googleSharedDrives(ctx, c)
+		if err != nil {
+			return err
+		}
+		for _, d := range drives {
+			stack = append(stack, d)
+		}
+	}
 	visited := map[string]bool{}
 	for len(stack) > 0 {
 		parent := stack[len(stack)-1]
@@ -147,7 +173,7 @@ func inventory(ctx context.Context, c *http.Client, provider string, checkpoint 
 			seen[next] = true
 			var err error
 			if provider == "drive" {
-				next, err = googlePage(ctx, c, parent.id, next, write)
+				next, err = googlePage(ctx, c, parent.id, next, includeShared, write)
 			} else {
 				next, err = microsoftPage(ctx, c, parent.id, next, write)
 			}
@@ -164,7 +190,48 @@ func inventory(ctx context.Context, c *http.Client, provider string, checkpoint 
 	}
 	return nil
 }
-func googlePage(ctx context.Context, c *http.Client, id, token string, write func(item) error) (string, error) {
+
+func googleSharedDrives(ctx context.Context, c *http.Client) ([]folder, error) {
+	var out []folder
+	seen := map[string]bool{}
+	next := ""
+	for {
+		if seen[next] {
+			return nil, errIncomplete
+		}
+		seen[next] = true
+		var page struct {
+			Drives *[]struct {
+				ID, Name string
+			}
+			NextPageToken string
+		}
+		params := url.Values{"pageSize": {"100"}, "fields": {"nextPageToken,drives(id,name)"}}
+		if next != "" {
+			params.Set("pageToken", next)
+		}
+		if err := get(ctx, c, google+"/drives?"+params.Encode(), &page); err != nil {
+			return nil, err
+		}
+		if page.Drives == nil {
+			return nil, errIncomplete
+		}
+		for _, d := range *page.Drives {
+			if d.ID == "" || d.Name == "" {
+				return nil, errIncomplete
+			}
+			safe := strings.ReplaceAll(d.Name, "/", "／")
+			out = append(out, folder{id: d.ID, path: "Shared Drives/" + safe + "/"})
+		}
+		if page.NextPageToken == "" {
+			break
+		}
+		next = page.NextPageToken
+	}
+	return out, nil
+}
+
+func googlePage(ctx context.Context, c *http.Client, id, token string, includeShared bool, write func(item) error) (string, error) {
 	var page struct {
 		Files *[]struct {
 			ID, Name, ModifiedTime, MimeType string
@@ -175,6 +242,10 @@ func googlePage(ctx context.Context, c *http.Client, id, token string, write fun
 	}
 	params := url.Values{"q": {fmt.Sprintf("'%s' in parents and trashed = false", strings.ReplaceAll(id, "'", "\\'"))},
 		"spaces": {"drive"}, "pageSize": {"1000"}, "fields": {"incompleteSearch,nextPageToken,files(id,name,size,modifiedTime,mimeType)"}}
+	if includeShared {
+		params.Set("supportsAllDrives", "true")
+		params.Set("includeItemsFromAllDrives", "true")
+	}
 	if token != "" {
 		params.Set("pageToken", token)
 	}
@@ -193,6 +264,204 @@ func googlePage(ctx context.Context, c *http.Client, id, token string, write fun
 		}
 	}
 	return page.NextPageToken, nil
+}
+
+type deltaBatch struct {
+	Mode    string   `json:"mode"`
+	Items   []item   `json:"items"`
+	Deleted []string `json:"deleted,omitempty"`
+}
+
+func googleStartToken(ctx context.Context, c *http.Client, includeShared bool) (string, error) {
+	var res struct {
+		StartPageToken string
+	}
+	params := url.Values{"fields": {"startPageToken"}}
+	if includeShared {
+		params.Set("supportsAllDrives", "true")
+	}
+	if err := get(ctx, c, google+"/changes/startPageToken?"+params.Encode(), &res); err != nil {
+		return "", err
+	}
+	return res.StartPageToken, nil
+}
+
+func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string, includeShared bool, checkpoint func() error) (deltaBatch, string, error) {
+	if provider == "drive" {
+		if savedToken == "" {
+			token, err := googleStartToken(ctx, c, includeShared)
+			if err != nil {
+				return deltaBatch{}, "", err
+			}
+			var items []item
+			if err = inventoryWithOptions(ctx, c, provider, includeShared, checkpoint, func(row item) error {
+				items = append(items, row)
+				return nil
+			}); err != nil {
+				return deltaBatch{}, "", err
+			}
+			return deltaBatch{Mode: "full", Items: items}, token, nil
+		}
+		var batch deltaBatch
+		batch.Mode = "delta"
+		seen := map[string]bool{}
+		pageToken := savedToken
+		newStart := ""
+		for {
+			if seen[pageToken] {
+				return deltaBatch{}, "", errIncomplete
+			}
+			seen[pageToken] = true
+			var page struct {
+				Changes *[]struct {
+					FileID  string
+					Removed bool
+					File    *struct {
+						ID, Name, ModifiedTime, MimeType string
+						Trashed                          bool
+						Size                             int64 `json:"size,string"`
+					}
+				}
+				NextPageToken     string
+				NewStartPageToken string
+			}
+			params := url.Values{
+				"pageToken": {pageToken},
+				"pageSize":  {"1000"},
+				"fields":    {"nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,size,modifiedTime,mimeType,trashed))"},
+			}
+			if includeShared {
+				params.Set("supportsAllDrives", "true")
+				params.Set("includeItemsFromAllDrives", "true")
+			} else {
+				params.Set("restrictToMyDrive", "true")
+			}
+			err := get(ctx, c, google+"/changes?"+params.Encode(), &page)
+			if e := checkpoint(); e != nil {
+				return deltaBatch{}, "", e
+			}
+			if errors.Is(err, errDeltaReset) {
+				return fetchDelta(ctx, c, provider, "", includeShared, checkpoint)
+			}
+			if err != nil {
+				return deltaBatch{}, "", err
+			}
+			if page.Changes == nil {
+				return deltaBatch{}, "", errIncomplete
+			}
+			for _, ch := range *page.Changes {
+				if ch.Removed || ch.File == nil || ch.File.Trashed {
+					if ch.FileID != "" {
+						batch.Deleted = append(batch.Deleted, ch.FileID)
+					}
+					continue
+				}
+				f := ch.File
+				if f.ID == "" || f.Name == "" || f.MimeType == "" || f.Size < 0 {
+					return deltaBatch{}, "", errIncomplete
+				}
+				isDir := f.MimeType == "application/vnd.google-apps.folder"
+				size := f.Size
+				if isDir {
+					size = 0
+				}
+				batch.Items = append(batch.Items, item{f.ID, f.Name, f.ModifiedTime, size, isDir})
+			}
+			if page.NewStartPageToken != "" {
+				newStart = page.NewStartPageToken
+			}
+			if page.NextPageToken == "" {
+				break
+			}
+			pageToken = page.NextPageToken
+		}
+		if newStart == "" {
+			return deltaBatch{}, "", errIncomplete
+		}
+		return batch, newStart, nil
+	}
+
+	// OneDrive delta uses @odata.deltaLink stored inside the encrypted connection vault.
+	batch := deltaBatch{Mode: "delta"}
+	if savedToken == "" {
+		batch.Mode = "full"
+	}
+	next := savedToken
+	if next == "" {
+		next = graph + "/me/drive/root/delta?$select=id,name,size,lastModifiedDateTime,folder,parentReference,deleted"
+	}
+	seen := map[string]bool{}
+	deltaLink := ""
+	for {
+		if !strings.HasPrefix(next, graph+"/") || seen[next] {
+			return deltaBatch{}, "", errIncomplete
+		}
+		seen[next] = true
+		var page struct {
+			Value *[]struct {
+				ID, Name, LastModifiedDateTime string
+				Size                           int64
+				Folder                         *struct{}
+				Deleted                        *struct{}
+				ParentReference                *struct {
+					Path string
+				}
+			}
+			Next  string `json:"@odata.nextLink"`
+			Delta string `json:"@odata.deltaLink"`
+		}
+		err := get(ctx, c, next, &page)
+		if e := checkpoint(); e != nil {
+			return deltaBatch{}, "", e
+		}
+		if errors.Is(err, errDeltaReset) && savedToken != "" {
+			return fetchDelta(ctx, c, provider, "", includeShared, checkpoint)
+		}
+		if err != nil {
+			return deltaBatch{}, "", err
+		}
+		if page.Value == nil {
+			return deltaBatch{}, "", errIncomplete
+		}
+		for _, f := range *page.Value {
+			if f.ID == "" {
+				return deltaBatch{}, "", errIncomplete
+			}
+			if f.Deleted != nil {
+				batch.Deleted = append(batch.Deleted, f.ID)
+				continue
+			}
+			if f.Name == "" || f.Size < 0 {
+				return deltaBatch{}, "", errIncomplete
+			}
+			isDir := f.Folder != nil
+			size := f.Size
+			if isDir {
+				size = 0
+			}
+			rel := strings.ReplaceAll(f.Name, "/", "／")
+			if f.ParentReference != nil {
+				if idx := strings.Index(f.ParentReference.Path, "root:"); idx >= 0 {
+					prefix := strings.Trim(f.ParentReference.Path[idx+len("root:"):], "/")
+					if prefix != "" {
+						rel = prefix + "/" + rel
+					}
+				}
+			}
+			batch.Items = append(batch.Items, item{f.ID, rel, f.LastModifiedDateTime, size, isDir})
+		}
+		if page.Delta != "" {
+			deltaLink = page.Delta
+		}
+		if page.Next == "" {
+			break
+		}
+		next = page.Next
+	}
+	if deltaLink == "" {
+		return deltaBatch{}, "", errIncomplete
+	}
+	return batch, deltaLink, nil
 }
 func microsoftPage(ctx context.Context, c *http.Client, id, next string, write func(item) error) (string, error) {
 	var page struct {

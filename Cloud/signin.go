@@ -33,9 +33,11 @@ type googleApp struct {
 }
 
 type connection struct {
-	Provider string
-	App      googleApp
-	Token    string
+	Provider     string
+	App          googleApp
+	Token        string
+	DeltaToken   string `json:"delta_token,omitempty"`
+	SharedDrives bool   `json:"shared_drives,omitempty"`
 }
 
 func newAccount(provider, id, name string) (account, error) {

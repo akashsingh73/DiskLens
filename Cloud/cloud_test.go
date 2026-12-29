@@ -233,3 +233,45 @@ func TestClassifyAuthError(t *testing.T) {
 		t.Fatalf("expected exit 0 for nil, got %d", got)
 	}
 }
+
+func TestGoogleSharedDrivesAndDelta(t *testing.T) {
+	ctx := context.Background()
+	sharedPages := pages{
+		`{"drives":[{"id":"sd1","name":"Team/Archive"}]}`,
+		`{"files":[{"id":"f1","name":"report.pdf","size":"42","mimeType":"application/pdf"}]}`,
+		`{"files":[]}`,
+	}
+	client := &http.Client{Transport: &sharedPages}
+	var rows []item
+	err := inventoryWithOptions(ctx, client, "drive", true, func() error { return nil }, func(i item) error {
+		rows = append(rows, i)
+		return nil
+	})
+	if err != nil || len(rows) != 1 || rows[0].Path != "Shared Drives/Team／Archive/report.pdf" {
+		t.Fatalf("shared drive traversal mismatch: rows=%+v err=%v", rows, err)
+	}
+
+	// Simulate an expired Google delta token returning 410 Gone, falling back to full listing.
+	var calls int
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		switch calls {
+		case 1:
+			return &http.Response{StatusCode: http.StatusGone, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+		case 2:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"startPageToken":"tok2"}`))}, nil
+		case 3:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"files":[{"id":"x","name":"a.txt","size":"5","mimeType":"text/plain"}]}`))}, nil
+		default:
+			return nil, errors.New("unexpected call")
+		}
+	})
+	batch, next, err := fetchDelta(ctx, &http.Client{Transport: rt}, "drive", "expired-tok", false, func() error { return nil })
+	if err != nil || batch.Mode != "full" || next != "tok2" || len(batch.Items) != 1 {
+		t.Fatalf("expected full reset on 410, got batch=%+v next=%q err=%v", batch, next, err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

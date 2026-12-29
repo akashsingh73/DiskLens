@@ -65,6 +65,58 @@ func run(ctx context.Context, args []string, out io.Writer, store vault) int {
 			return 3
 		}
 		return 0
+	case "delta":
+		if !validID.MatchString(key) {
+			return 7
+		}
+		var c connection
+		if err := store.load(key, &c); err != nil {
+			if os.IsNotExist(err) {
+				return 4
+			}
+			return 3
+		}
+		includeShared := c.SharedDrives || (len(args) == 3 && args[2] == "--include-shared")
+		client, cfg, err := session(ctx, c)
+		if err != nil {
+			return 4
+		}
+		save := func() error {
+			if c.Token != cfg["token"] {
+				c.Token = cfg["token"]
+				if err := store.save(key, c); err != nil {
+					return errVault
+				}
+			}
+			return nil
+		}
+		a, err := identify(ctx, client, c.Provider)
+		if save() != nil {
+			return 3
+		}
+		if err != nil || a.ID != key {
+			return 4
+		}
+		batch, nextToken, err := fetchDelta(ctx, client, c.Provider, c.DeltaToken, includeShared, save)
+		if errors.Is(err, errVault) {
+			return 3
+		}
+		if errors.Is(err, errAuth) {
+			return 4
+		}
+		if err != nil {
+			return 5
+		}
+		if json.NewEncoder(out).Encode(batch) != nil {
+			return 5
+		}
+		c.Token = cfg["token"]
+		c.DeltaToken = nextToken
+		c.SharedDrives = includeShared
+		if err := store.save(key, c); err != nil {
+			return 3
+		}
+		return 0
 	case "list":
 		if !validID.MatchString(key) {
 			return 7
