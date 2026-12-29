@@ -40,6 +40,36 @@ extension DiskLensTests {
             return
         }
 
+        // Exercise automatic registration at an actual volume boundary. Keep
+        // the catalogue, history and folder snapshots off the test volume.
+        do {
+            let home = fm.temporaryDirectory.appendingPathComponent("volume-scan-\(UUID())")
+            let store = LibraryStore(url: home.appendingPathComponent("Library/catalogue.sqlite"))
+            HistoryStore.testFolder = home
+            let app = AppModel(store: store)
+            defer {
+                app.library.close()
+                HistoryStore.waitForWrites()
+                HistoryStore.testFolder = nil
+                try? fm.removeItem(at: home)
+            }
+            app.scan(path: root)
+            guard runMainLoop(until: { !app.isScanning }), case .saved(let q, _) = app.inventoryState else {
+                c.fail("couldn't save the exFAT inventory: \(app.errorText)")
+                return
+            }
+            let first = try store.snapshot()
+            c.equal(first.sources.count, 1, "one source for the entire drive")
+            c.equal(first.sources.first?.base, "", "the drive is a volume root")
+            c.expect(try store.report(.init(page: .files, source: q.source, folder: "Big")).matches >= bigCount,
+                     "the full drive inventory includes every file in Big")
+            app.rescan()
+            c.expect(runMainLoop(until: { !app.isScanning }), "drive rescan finished")
+            let second = try store.snapshot()
+            c.equal(second.sources.map(\.id), [q.source], "drive rescan reuses the same source")
+            c.equal(second.history.count, 2, "both completed scans recorded")
+        } catch { c.fail("exFAT automatic inventory: \(error)") }
+
         /// The files a folder holds, as the disk lists them. That includes the "._" files macOS keeps
         /// there for details exFAT can't store (FileManager leaves them out), which take space like
         /// any file, and which du counts too.

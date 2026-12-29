@@ -15,7 +15,8 @@ fi
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 TARGET="$(uname -m)-apple-macos14.0"
 OUT="build/tests"
-mkdir -p "$OUT"
+mkdir -p "$OUT/Library"
+cp Library/*.sql "$OUT/Library/"
 
 # The app is built in the Swift 5 language mode; this keeps it ready for Swift 6's stricter
 # concurrency checks (any warning there fails the run).

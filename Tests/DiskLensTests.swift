@@ -14,6 +14,8 @@ struct DiskLensTests {
         let checks = Checks()
         unitTests(checks)
         changeTests(checks)
+        libraryTests(checks)
+        workspaceTests(checks)
         do {
             let fixture = try Fixture()
             defer { fixture.remove() }

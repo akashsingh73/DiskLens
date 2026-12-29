@@ -118,6 +118,36 @@ int main(int argc, char **argv) {
     CHECK(QFile::remove(second));
     action->click();
     CHECK(waitFor(ready));
+    // An external restore consumes the move on rescan and also when the
+    // user clicks Undo before rescanning. A different file must block it.
+    auto undoWarning = [&] {
+        QString warning;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, &w, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(app.activeModalWidget())) {
+                warning = box->text();
+                box->accept();
+            }
+        });
+        timer.start(0);
+        restore->click();
+        return warning;
+    };
+    CHECK(confirm(false, true) && waitFor(empty));
+    const auto moved = trash.entryList(QDir::Files);
+    CHECK(moved.size() == 1 && write(file, "replacement"));
+    auto message = undoWarning();
+    CHECK(!message.isEmpty() && !message.contains("left it in the trash"));
+    CHECK(restore->isVisible() && QFileInfo(file).size() == 11);
+    CHECK(QFile::remove(file) && QFile::rename(trash.filePath(moved.first()), file));
+    CHECK(undoWarning().isEmpty());
+    CHECK(waitFor(ready) && !restore->isVisible() && QFileInfo(file).size() == 8);
+    CHECK(confirm(false, true) && waitFor(empty));
+    const auto next = trash.entryList(QDir::Files);
+    CHECK(next.size() == 1 && QFile::rename(trash.filePath(next.first()), file));
+    action->click();
+    CHECK(waitFor(ready) && !restore->isVisible());
     CHECK(confirm(true, true));
     CHECK(waitFor(empty) && !QFileInfo::exists(file));
     CHECK(write(file, "second"));
@@ -144,7 +174,7 @@ int main(int argc, char **argv) {
     CHECK(write(cached, "cached") && write(root.filePath("Sample/.cache/child/item"), "other"));
     action->click();
     CHECK(waitFor(ready));
-    auto *tabs = w.findChild<QTabBar *>();
+    auto *tabs = w.findChild<QTabBar *>("views");
     CHECK(tabs);
     tabs->setCurrentIndex(Suggestions);
     auto *move = w.findChild<QPushButton *>("moveSuggestion");

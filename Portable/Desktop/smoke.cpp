@@ -29,10 +29,40 @@ int main(int argc, char **argv) {
     QTemporaryDir dir(QDir::tempPath() + "/DiskLens test XXXXXX");
     CHECK(dir.isValid());
     app.setOrganizationName("DiskLensTests");
-    app.setApplicationName("DiskLensSmoke");
+    app.setApplicationName("DiskLensSmoke-" + QUuid::createUuid().toString(QUuid::WithoutBraces));
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path() + "/Settings");
     QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, dir.path() + "/System");
+#ifdef Q_OS_WIN
+    // The optional Cloud Files test creates these placeholders on NTFS.
+    if (argc >= 3 && app.arguments()[1] == "--check-cloud") {
+        QDir sync(app.arguments()[2]);
+        DLInfo info{};
+        for (const auto &name : {"Remote.bin", "Deferred folder", "Local folder"}) {
+            CHECK(dl_inspect(sync.filePath(name).toUtf8().constData(), &info) && info.skipped);
+        }
+        CHECK(!dl_open(sync.path().toUtf8().constData(), &info));
+        QSettings().setValue("readCloud", false);
+        Window window;
+        window.show();
+        window.scan(sync.path());
+        auto *table = window.findChild<QTableView *>("results");
+        auto *action = window.findChild<QPushButton *>("action");
+        CHECK(table && action);
+        auto ready = [&] {
+            return action->text() == "Rescan" && table->isVisible() && table->model()->rowCount() == 4;
+        };
+        CHECK(waitFor(ready));
+        QPushButton *read = nullptr;
+        for (auto *button : window.findChildren<QPushButton *>())
+            if (button->isVisible() && button->text().contains("Read Now")) read = button;
+        CHECK(read && read->text().startsWith("1 cloud folder"));
+        if (argc == 4) CHECK(window.grab().save(app.arguments()[3]));
+        read->click();
+        CHECK(waitFor([&] { return ready() && !read->isVisible(); }));
+        return 0;
+    }
+#endif
     QDir root(dir.path() + "/Workspace");
     CHECK(root.mkpath("."));
     const QString path = root.path();
@@ -57,7 +87,7 @@ int main(int argc, char **argv) {
         Window shell;
         shell.show();
         CHECK(waitFor([&] { return shell.isVisible() && !shell.windowIcon().isNull(); }));
-        CHECK(shell.findChild<QPushButton *>("start")->isVisible());
+        CHECK(shell.findChild<QPushButton *>("chooseQuickScan")->isVisible());
         CHECK(shell.findChild<QTabBar *>("views")->count() == 8);
         if (app.arguments().size() == 3) CHECK(shell.grab().save(app.arguments().last()));
         return 0;
@@ -170,6 +200,15 @@ int main(int argc, char **argv) {
         if (!suffix.isEmpty()) output.insert(output.size() - 4, "-" + suffix);
         return window.grab().save(output);
     };
+    auto *library = window.findChild<QPushButton *>("library");
+    auto *scanner = window.findChild<QPushButton *>("scanner");
+    auto *reports = window.findChild<QTabBar *>("libraryReports");
+    auto *inventory = window.findChild<QTreeWidget *>("libraryRows");
+    auto *save = window.findChild<QPushButton *>("saveScan");
+    CHECK(library && scanner && scanner->isChecked() && reports && inventory && save);
+    library->click();
+    CHECK(library->isChecked() && reports->isVisible() && reports->tabText(reports->currentIndex()) == "Overview");
+    CHECK(waitFor([&] { return save->isEnabled(); }));
     CHECK(capture("welcome"));
     window.scan(path);
     action->click();
@@ -182,6 +221,25 @@ int main(int argc, char **argv) {
     CHECK(tree->model()->rowCount(tree->model()->index(0, 0)) == 14);
     CHECK(waitFor([&] { return !window.findChild<QLabel *>("status")->text().startsWith("Reading"); }));
     CHECK(capture("details"));
+    CHECK(waitFor([&] { return save->isEnabled() && save->isVisible(); }));
+    if (save->text() != "View Inventory") qWarning() << save->toolTip();
+    CHECK(save->text() == "View Inventory" && !QApplication::activeModalWidget());
+    save->click();
+    CHECK(waitFor([&] { return inventory->isVisible() && inventory->topLevelItemCount() > 0 &&
+                               reports->tabText(reports->currentIndex()) == "Inventory"; }));
+    CHECK(inventory->window() == &window && library->isChecked());
+    CHECK(capture("inventory"));
+    reports->setCurrentIndex(0);
+    CHECK(waitFor([&] { return inventory->topLevelItemCount() == 1 && inventory->topLevelItem(0)->text(0) == "Workspace"; }));
+    CHECK(capture("library"));
+    scanner->click();
+    CHECK(contains("Projects") && save->text() == "View Inventory");
+    save->click();
+    CHECK(waitFor([&] { return inventory->isVisible() && inventory->topLevelItemCount() > 1; }));
+    auto *scanNow = window.findChild<QPushButton *>("scanSource");
+    CHECK(scanNow && scanNow->isVisible() && scanNow->isEnabled());
+    scanner->click();
+    CHECK(contains("Projects") && contains("Music"));
     table->setColumnWidth(1, 116);
     table->sortByColumn(0, Qt::AscendingOrder);
     tabs->setCurrentIndex(Treemap);
@@ -275,6 +333,15 @@ int main(int argc, char **argv) {
     CHECK(waitFor([&] {
         return action->text() == "Rescan" && contains("Empty 254") && table->model()->rowCount() == 269;
     }));
+    CHECK(table->model()->headerData(2, Qt::Horizontal).toString() == "Change");
+    CHECK(table->columnWidth(1) == 116 && table->columnWidth(0) >= 180);
+    CHECK(capture("rescan"));
+    window.resize(900, 600);
+    CHECK(waitFor([&] { return table->horizontalScrollBar()->isVisible(); }));
+    CHECK(table->columnWidth(0) >= 180 && table->columnWidth(1) == 116);
+    window.resize(1440, 800);
+    CHECK(waitFor([&] { return !table->horizontalScrollBar()->isVisible() && table->columnWidth(0) > 250; }));
+    window.resize(1280, 788);
     tabs->setCurrentIndex(History);
     CHECK(contains("Empty 254"));
     CHECK(capture("history"));
@@ -355,6 +422,14 @@ int main(int argc, char **argv) {
         QApplication::processEvents();
         CHECK(dark.grab().save(image));
     }
+    library->click();
+    CHECK(waitFor([&] { return scanNow->isVisible() && scanNow->isEnabled(); }));
+    scanNow->click();
+    library->click();
+    CHECK(waitFor([&] { return action->text() == "Rescan"; }));
+    CHECK(library->isChecked() && inventory->isVisible());
+    scanner->click();
+    CHECK(waitFor([&] { return contains("Projects") && contains("Music"); }));
     CHECK(root.mkpath("Projects/Studio/New artwork"));
     {
         QFile addition(root.filePath("Projects/Studio/New artwork/final.bin"));
@@ -364,6 +439,16 @@ int main(int argc, char **argv) {
     tabs->setCurrentIndex(History);
     window.scan(root.filePath("Projects"));
     CHECK(waitFor([&] { return action->text() == "Rescan" && contains("New artwork"); }));
+    CHECK(waitFor([&] { return save->isEnabled() && save->text() == "View Inventory"; }));
+    save->click();
+    CHECK(waitFor([&] { return scanNow->isEnabled() && scanNow->text() == "Scan Folder" &&
+                               inventory->topLevelItemCount() > 0; }));
+    for (int i = 0; i < inventory->topLevelItemCount(); ++i)
+        CHECK(inventory->topLevelItem(i)->text(0).startsWith("Projects/"));
+    CHECK(!inventory->findItems("Projects/Studio/New artwork/final.bin", Qt::MatchExactly).isEmpty());
+    scanNow->click();
+    CHECK(waitFor([&] { return scanner->isChecked() && window.windowTitle().startsWith("Projects") &&
+                               action->text() == "Rescan"; }));
     window.scan(root.filePath("missing"));
     CHECK(waitFor([&] { return !action->isEnabled() && !tree->isVisible(); }));
     return 0;
