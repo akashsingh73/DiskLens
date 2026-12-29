@@ -6,6 +6,7 @@ DerivedData/
 
 # Archives of the source; make them from git when needed
 *.zip
+*.disklens
 
 # macOS Finder metadata
 .DS_Store
@@ -28,3 +29,8 @@ DerivedData/
 # Portable Swift package and Qt builds
 /.build/
 /.swiftpm/
+
+# Private Google Desktop OAuth credentials and local helper builds
+client_secret_*.json
+/Cloud/disklens-cloud
+/Cloud/disklens-cloud.exe

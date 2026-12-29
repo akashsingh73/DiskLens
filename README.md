@@ -7,9 +7,11 @@ and how old your data is.
 ![DiskLens showing a treemap of the apps that come with macOS](docs/treemap.jpg)
 
 - **Free and open source** under the MIT license. No account, no ads, no telemetry.
-- **Private**: DiskLens never connects to the internet. Everything stays on your Mac.
-- **Fast and native**: built with SwiftUI and AppKit, it reads about half a million files in about a second,
-  several folders at once, and shows the folder tree within a moment, filling it in as the scan goes.
+- **Local-first disk analyzer and offline drive catalogue.** Explore live space usage immediately and
+  search saved drives offline. Cloud metadata listing is strictly opt-in for accounts you connect.
+  DiskLens has no hosted service.
+- **Native on Mac.** The folder tree fills in live. The same scan saves individual file records
+  to a local, searchable inventory.
 - **Easy to build**: one command with Apple's free Command Line Tools. No Xcode, no Apple developer account,
   no Gatekeeper warnings.
 
@@ -17,7 +19,39 @@ Requires macOS 14 (Sonoma) or later, on Apple silicon or Intel.
 
 For Windows and Linux, see the [desktop preview and build instructions](Portable/README.md).
 
+## Find files across drives
+
+On a fresh install, DiskLens opens straight into **Scanner** so you can drop a folder and explore
+it immediately. Once you have saved sources, it opens on **Library → Overview** (change **On launch**
+in Settings to pick **Library**, **Scanner**, or **Automatic**). Search your saved files at the top
+or select **Inventory** in the sidebar. You can browse a saved drive even when it’s disconnected.
+
+Choose **Scan Drive or Folder**, use a **Quick scan** target or drop a folder on the window.
+DiskLens automatically saves its inventory when the scan finishes. **View Inventory** opens
+the exact files from that location. **Rescan** updates the same source. Scanning a folder
+inside a saved drive only updates that folder. Switch between **Library** and **Scanner**
+at the top left while you work.
+
+1. After scanning, use **Edit source** to give the drive a recognizable name, its physical location
+   and a physical disk ID such as `ARCHIVE-01`. Use that ID for every partition on the same device.
+2. Open **Footprint** and switch between projects and sources. Compare allocated space with
+   logical sizes. Expand a group to assign a shared project name across folders.
+3. Choose **Add Cloud** and sign in with Google Drive or OneDrive. Repeat for each account.
+   The bundled connector maps the default drive automatically. See the guide if Google requires
+   a separate desktop client. Synced folders and existing rclone remotes are also supported.
+4. Open **Inventory** to search offline, click a filename for exact bytes or **Export CSV**
+   to save every matching row. **Verify** reads local files on request. **Duplicates**
+   shows matching contents and **Protection** highlights files without a confirmed second disk.
+
+See the [Library guide](Library/README.md) for account setup, coverage limits, offline inventory
+exchange between computers and the meaning of each total.
+
 ## Install
+
+Packaged builds include the cloud connector. For a new build from source, either install
+[Go 1.26 or newer](https://go.dev/dl/) or pass a checksum-verified prebuilt helper via
+`DISKLENS_CLOUD_HELPER`. Without Go or a prebuilt connector, local scanning, offline inventory,
+and existing remotes still work. See [building the cloud connector](Cloud/README.md).
 
 1. Install Apple's free Command Line Tools, if you haven't already:
 
@@ -108,7 +142,7 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
 - **Search** (⌘F): find folders and files by name anywhere in the scan, largest first, with where each one is.
   Folders and Top Files show up as you type; other files turn up as DiskLens reads the scanned folders again in the
   background (a scan keeps only folder totals, not every file). Choose a result to go there.
-- **Recent scans** on the start screen, to scan a folder again with one click.
+- **Recent Scans** on Overview and in the Scanner sidebar before a scan.
 - **Clean up safely**: right-click anything to reveal it in Finder, open it, Quick Look it, copy its path, move it
   to the Trash (⌘⌫), or delete it immediately, without the Trash (⌥⌘⌫), in the folder tree, Details, the treemap and
   Top Files. Select several in the folder tree, Details or Top Files (⌘-click or ⇧-click) to do it to all of them at
@@ -132,6 +166,8 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
 
 | To | Do this |
 | --- | --- |
+| Switch views | ⇧⌘L for Library, ⇧⌘S for Scanner. ⌘F searches the active view. |
+| Refresh Library | ⌘R checks connections and reloads saved data. Use **Scan Now** or **Refresh Cloud** to list a source again. |
 | Scan | ⌘O to choose a folder (or drop one onto the window), ⇧⌘H for your home folder, ⌘R to rescan, ⌘. to stop |
 | Scan several things at once | ⌘N (or right-click DiskLens in the Dock ▸ New Window) for a new window: each window has its own scan, view and Back / Forward, and a slow or stopped scan in one never holds up another |
 | Another DiskLens | ⌥⌘N, File ▸ New Instance, or the Dock menu ▸ New Instance: a separate copy of the app, like a second VS Code, with windows and memory of its own |
@@ -175,16 +211,25 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
 
 ## Privacy
 
-- DiskLens makes no network connections.
-- It reads file names, sizes, dates and icons. It opens a file only when you ask it to (Open or Quick Look).
+- Local scans and Library search require no DiskLens account or network service. Cloud folder
+  enumeration may contact a sync provider. Sign-in opens your browser and uses the rclone OAuth
+  library. The connector requests metadata from the selected provider. Direct sign-ins are encrypted
+  under `~/Library/Application Support/DiskLens/Connections` using keys stored in Keychain.
+  Sign out before removing the app. Existing external rclone remotes use their own configuration.
+- Indexing records metadata. **Verify** explicitly reads accessible local files for SHA-256 checks.
+  Previewing or opening a file can also read it.
 - It keeps a small scan history in `~/Library/Application Support/DiskLens`: one total per scan in `history.json`,
   and, for the last two scans of the ten folders you scanned most recently, the names and sizes of their largest
   subfolders in `snapshots.json` (at most 3 MB), so it can show what changed. Its settings are in the macOS defaults
-  domain `local.disklens.app`. Nothing else is stored.
+  domain `local.disklens.app`.
+- Library automatically stores the metadata of scanned files, including paths, timestamps, source labels, size history and
+  optional checksums in `~/Library/Application Support/DiskLens/Library`. Use **Remove from Library**
+  to forget one source. Keep exported `.disklens` inventories private.
 
 ## Uninstall
 
-Quit DiskLens and delete `/Applications/DiskLens.app`. To remove its history and settings too:
+Quit DiskLens and delete `/Applications/DiskLens.app`. The commands below also remove its local
+Library, history and settings. Export any inventories you want to keep first.
 
 ```bash
 rm -rf ~/Library/Application\ Support/DiskLens
@@ -290,6 +335,7 @@ A few rules keep DiskLens stable; please keep to them:
 | `build.sh`, `test.sh` | Build (and install) the app, numbered as in the Xcode project; run the tests |
 | `Tests/DiskLensTests.swift`, `TrashTests.swift`, `RemovalTests.swift`, `ExFATTests.swift` | The tests; what can be moved to the Trash, and several things at once; the questions asked, Undo, deleting at once and a drive's Trash; an exFAT disk image |
 | `DiskLens/ScanEngine.swift`, `Scanner.swift` | The scanner: reads the folder itself, then the folders in it in parallel with `fts` |
+| `DiskLens/Library*.swift`, `Library/*.sql` | Persistent drive and cloud inventories, search, checksums, reports and inventory exchange |
 | `DiskLens/Node.swift`, `ScanTypes.swift` | The folder tree and scan statistics |
 | `DiskLens/TreeOutline.swift` | The folder tree with size bars (AppKit outline view) |
 | `DiskLens/Navigation.swift` | The command bar (scan, back, forward, up, size mode, search) and the clickable path bar |
