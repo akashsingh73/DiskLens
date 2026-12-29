@@ -361,13 +361,13 @@ extension LibraryStore {
             let filter =
                 candidatesOnly
                 ? """
-                AND EXISTS (SELECT 1 FROM entries x WHERE x.size=o.size AND x.kind=0 AND x.fresh=1 AND x.rowid<>o.eid)
+                AND EXISTS (SELECT 1 FROM entries x WHERE x.size=o.size AND x.kind=0 AND x.fresh=1 AND x.owner=1 AND x.rowid<>o.eid)
                 """ : ""
             let peerQuery = try LibrarySQL.Statement(
                 db,
                 """
                 SELECT rowid,path,original,size,modified,stamp,source,coalesce(hash,'') FROM entries
-                WHERE size=? AND kind=0 AND fresh=1 AND rowid<>?
+                WHERE size=? AND kind=0 AND fresh=1 AND owner=1 AND rowid<>?
                 """)
             let update = try LibrarySQL.Statement(
                 db,
@@ -485,6 +485,7 @@ private struct ArchiveHeader: Codable {
 // Optional encrypted envelope wraps the exact v1 plaintext archive with PBKDF2-HMAC-SHA256 + AES-256-GCM.
 private let encryptedMagic = Data("DISKLENS-ENC-1\n".utf8)
 private let pbkdf2Iterations: UInt32 = 200_000
+private let maxEncryptedArchiveBytes: Int64 = 512 * 1024 * 1024
 
 private struct EncryptedHeader: Codable {
     let salt: String
@@ -516,6 +517,7 @@ private func deriveArchiveKey(passphrase: String, salt: Data, iterations: UInt32
         }
     }
     guard status == kCCSuccess else { throw LibraryError("Couldn’t derive encryption key.") }
+    defer { derived.resetBytes(in: 0..<derived.count) }
     return SymmetricKey(data: derived)
 }
 
@@ -574,6 +576,12 @@ extension LibraryStore {
         try stream.synchronize()
         try stream.close()
         if let passphrase, !passphrase.isEmpty {
+            let plainSize =
+                ((try? FileManager.default.attributesOfItem(atPath: plainTemp.path)[.size]) as? NSNumber)?.int64Value
+                ?? 0
+            guard plainSize <= maxEncryptedArchiveBytes else {
+                throw LibraryError("This inventory is too large for encrypted export (over 512 MB).")
+            }
             let plainData = try Data(contentsOf: plainTemp)
             let salt = try randomBytes(32)
             let nonceBytes = try randomBytes(12)
@@ -595,9 +603,9 @@ extension LibraryStore {
             try encStream.write(contentsOf: sealed.tag)
             try encStream.synchronize()
             try encStream.close()
-            try FileManager.default.moveItem(at: encTemp, to: file)
+            try LibraryStore.commitFile(from: encTemp, to: file)
         } else {
-            try FileManager.default.moveItem(at: plainTemp, to: file)
+            try LibraryStore.commitFile(from: plainTemp, to: file)
         }
     }
 
@@ -611,6 +619,11 @@ extension LibraryStore {
         if prefix == encryptedMagic {
             guard let passphrase, !passphrase.isEmpty else {
                 throw LibraryError("This inventory is encrypted. Enter its passphrase to import.", needsPassphrase: true)
+            }
+            let fileSize =
+                ((try? FileManager.default.attributesOfItem(atPath: file.path)[.size]) as? NSNumber)?.int64Value ?? 0
+            guard fileSize <= maxEncryptedArchiveBytes + 4096 else {
+                throw LibraryError("This encrypted inventory exceeds the 512 MB limit.")
             }
             let raw = try Data(contentsOf: file)
             let afterMagic = raw.dropFirst(encryptedMagic.count)

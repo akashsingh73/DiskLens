@@ -565,6 +565,41 @@ extension DiskLensTests {
             let compacted = try store.compact()
             c.expect(compacted.after > 0, "catalogue compaction succeeds")
 
+            c.section("Deep audit regressions: hard-link Verify, overwrite exports, *.ext, duplicate CSV headers")
+            // Single inode with 2 hard links must NOT count as a duplicate candidate.
+            let hlDir = base.appendingPathComponent("HardlinkOnly")
+            try fm.createDirectory(at: hlDir, withIntermediateDirectories: true)
+            let hlOrig = hlDir.appendingPathComponent("only-one-inode.bin")
+            try Data(repeating: 0x42, count: 128).write(to: hlOrig)
+            try fm.linkItem(at: hlOrig, to: hlDir.appendingPathComponent("second-name.bin"))
+            var hlSrc = try LibrarySource.inspect(hlDir.path)
+            try store.register(hlSrc)
+            try store.index(hlSrc, progress: ScanProgress())
+            hlSrc = try store.snapshot().sources.first(where: { $0.id == hlSrc.id }).unwrap()
+            _ = try store.verifySummary(hlSrc, candidatesOnly: true, progress: ScanProgress())
+            let hlRows = try store.report(.init(page: .files, source: hlSrc.id, kind: 1)).rows
+            c.expect(hlRows.allSatisfy { $0.hash.isEmpty }, "hard link to same inode is not falsely treated as duplicate candidate")
+            // Overwrite existing CSV and .disklens exports atomically.
+            try Data("old".utf8).write(to: cmpCSV)
+            c.equal(try store.exportCompareCSV(triQuery, to: cmpCSV, progress: ScanProgress()), 5, "compare CSV overwrites existing file")
+            let invCSV = base.appendingPathComponent("inv-overwrite.csv")
+            try Data("old".utf8).write(to: invCSV)
+            c.equal(try store.exportCSV(.init(page: .files, source: srcA.id, ext: "*.RAW"), to: invCSV, progress: ScanProgress()), 1, "*.RAW filter and overwrite CSV succeed")
+            try Data("old".utf8).write(to: encArchive)
+            try store.export(srcA, to: encArchive, passphrase: "pw2", progress: ScanProgress())
+            c.expect(fm.fileExists(atPath: encArchive.path), "encrypted export overwrites existing file")
+            // Duplicate drive names get disambiguated with [CODE] in matrix CSV headers.
+            var origBName = srcB
+            origBName.name = srcA.name
+            try store.edit(origBName)
+            let dupHeaderCSV = base.appendingPathComponent("dup-header.csv")
+            _ = try store.exportCompareCSV(.init(page: .compare, compareSources: [srcA.id, srcB.id]), to: dupHeaderCSV, progress: ScanProgress())
+            let dupHeader = try String(contentsOf: dupHeaderCSV, encoding: .utf8).components(separatedBy: "\r\n").first ?? ""
+            c.expect(dupHeader.contains("[\(srcA.code)]") && dupHeader.contains("[\(srcB.code)]"), "duplicate drive names disambiguated in CSV header")
+            // FTS5 integrity check runs cleanly inside checkHealth().
+            let postHealth = try store.checkHealth()
+            c.expect(postHealth.ok && postHealth.details.contains("search index"), "checkHealth validates FTS5 search index")
+
         } catch { c.fail("Library: \(error.localizedDescription) \(error)") }
     }
 }

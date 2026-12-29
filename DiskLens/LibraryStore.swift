@@ -33,7 +33,7 @@ final class LibrarySQL {
         }
         db = ptr
         sqlite3_busy_timeout(db, 4500)
-        try exec("PRAGMA foreign_keys=ON; PRAGMA temp_store=FILE; PRAGMA synchronous=NORMAL;")
+        try exec("PRAGMA foreign_keys=ON; PRAGMA temp_store=FILE; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16384;")
         let version = try scalar("PRAGMA user_version")
         guard version <= 2 else { throw LibraryError("A newer DiskLens is needed to open this library.") }
         if version == 0 {
@@ -452,6 +452,15 @@ struct LibraryHealth: Sendable {
 }
 
 extension LibraryStore {
+    /// Atomically move a completed temp file into place, replacing an existing destination if needed.
+    static func commitFile(from temp: URL, to destination: URL) throws {
+        if FileManager.default.fileExists(atPath: destination.path) {
+            _ = try FileManager.default.replaceItemAt(destination, withItemAt: temp)
+        } else {
+            try FileManager.default.moveItem(at: temp, to: destination)
+        }
+    }
+
     func checkHealth() throws -> LibraryHealth {
         let fm = FileManager.default
         func fileSize(_ path: String) -> Int64 {
@@ -464,10 +473,19 @@ extension LibraryStore {
         }
         let db = try connect()
         let lines = try db.read("PRAGMA integrity_check(10)") { $0.text(0) }
-        let ok = lines.count == 1 && lines[0].lowercased() == "ok"
+        var issues: [String] = []
+        if !(lines.count == 1 && lines[0].lowercased() == "ok") {
+            issues.append(contentsOf: lines)
+        }
+        do {
+            try db.exec("INSERT INTO paths(paths) VALUES('integrity-check')")
+        } catch {
+            issues.append("Search index (FTS5): " + error.localizedDescription)
+        }
+        let ok = issues.isEmpty
         return LibraryHealth(
             dbBytes: dbBytes, walBytes: walBytes, ok: ok,
-            details: ok ? "Integrity check passed." : lines.joined(separator: "\n"))
+            details: ok ? "Integrity and search index checks passed." : issues.joined(separator: "\n"))
     }
 
     func compact() throws -> (before: Int64, after: Int64) {

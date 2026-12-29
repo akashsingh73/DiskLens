@@ -263,7 +263,7 @@ extension LibraryStore {
             whereParts.append("e.kind IN (0,2) AND e.modified>0 AND e.modified<=?")
             values.append(cutoff)
         }
-        let cleanExt = q.ext.trimmingCharacters(in: CharacterSet(charactersIn: " .\t\n")).lowercased()
+        let cleanExt = q.ext.trimmingCharacters(in: CharacterSet(charactersIn: " *.\t\n")).lowercased()
         if !cleanExt.isEmpty {
             whereParts.append("e.kind IN (0,2) AND lower(substr(e.path, -?))=?")
             let suffix = "." + cleanExt
@@ -399,7 +399,15 @@ extension LibraryStore {
             out.missingBySource[id] = 0
             out.uniqueBySource[id] = 0
         }
+        let topLimit = max(0, q.offset) + LibraryQuery.limit
+        let pruneThreshold = max(topLimit * 2, 1024)
+        func comesBefore(_ a: LibraryCompareRow, _ b: LibraryCompareRow) -> Bool {
+            if a.status != b.status { return a.status.rawValue < b.status.rawValue }
+            if a.maxSize != b.maxSize { return a.maxSize > b.maxSize }
+            return a.path < b.path
+        }
         var filtered: [LibraryCompareRow] = []
+        var totalMatches: Int64 = 0
         try streamCompare(db: db, sourceIDs: sourceIDs, text: q.text, progress: stop) { row in
             switch row.status {
             case .onlyOne:
@@ -431,19 +439,23 @@ extension LibraryStore {
                 out.missingBySource[cell.sourceID, default: 0] += 1
             }
             if Self.matchesCompareFilter(row.status, filter: q.compareFilter) {
+                totalMatches += 1
                 filtered.append(row)
+                if filtered.count > pruneThreshold {
+                    filtered.sort(by: comesBefore)
+                    filtered.removeSubrange(topLimit...)
+                }
             }
         }
-        out.totalMatches = Int64(filtered.count)
-        filtered.sort {
-            if $0.status != $1.status { return $0.status.rawValue < $1.status.rawValue }
-            if $0.maxSize != $1.maxSize { return $0.maxSize > $1.maxSize }
-            return $0.path < $1.path
+        out.totalMatches = totalMatches
+        filtered.sort(by: comesBefore)
+        if filtered.count > topLimit {
+            filtered.removeSubrange(topLimit...)
         }
         let start = min(max(0, q.offset), filtered.count)
         let end = min(start + LibraryQuery.limit, filtered.count)
         out.rows = Array(filtered[start..<end])
-        out.more = end < filtered.count
+        out.more = Int64(end) < totalMatches
         return out
     }
 
@@ -457,7 +469,14 @@ extension LibraryStore {
         defer { withExtendedLifetime(progress) { db.clearInterrupt() } }
         try db.exec("BEGIN")
         let allSources = try sources(db)
-        let names = sourceIDs.map { id in allSources.first(where: { $0.id == id })?.name ?? id }
+        let rawNames = sourceIDs.map { id in allSources.first(where: { $0.id == id })?.name ?? id }
+        var nameCounts: [String: Int] = [:]
+        for name in rawNames { nameCounts[name, default: 0] += 1 }
+        let names = zip(sourceIDs, rawNames).map { id, name in
+            guard (nameCounts[name] ?? 0) > 1 else { return name }
+            let code = allSources.first(where: { $0.id == id })?.code ?? String(id.prefix(6)).uppercased()
+            return "\(name) [\(code)]"
+        }
         let temp = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).compare.partial")
         let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw LibraryError("Couldn’t create the comparison CSV.") }
@@ -490,7 +509,7 @@ extension LibraryStore {
         if progress.isCancelled { throw CancellationError() }
         try file.write(contentsOf: buffer)
         try file.close()
-        try FileManager.default.moveItem(at: temp, to: url)
+        try LibraryStore.commitFile(from: temp, to: url)
         return count
     }
 
@@ -551,7 +570,7 @@ extension LibraryStore {
         if progress.isCancelled { throw CancellationError() }
         try file.write(contentsOf: buffer)
         try file.close()
-        try FileManager.default.moveItem(at: temp, to: url)
+        try LibraryStore.commitFile(from: temp, to: url)
         return count
     }
     static func csvField(_ raw: String) -> String {

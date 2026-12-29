@@ -608,7 +608,7 @@ int verify(Connection &c, const Source &s, int mode, Progress &progress) {
     const bool recheck = mode == 2;
     const QString filter = candidatesOnly
                                ? "AND EXISTS (SELECT 1 FROM entries x WHERE x.size=o.size AND x.kind=0 AND "
-                                 "x.fresh=1 AND x.rowid<>o.eid) "
+                                 "x.fresh=1 AND x.owner=1 AND x.rowid<>o.eid) "
                                : "";
     const QString sql = QString("SELECT eid,path,original,size,modified,stamp FROM owners o "
                                 "WHERE source=? AND eid>? AND kind=0 AND fresh=1 AND size>0 %1 %2"
