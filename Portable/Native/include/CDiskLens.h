@@ -12,6 +12,9 @@ typedef struct {
     int64_t size, allocated, modified;
     uint32_t links;
     uint8_t directory, hidden, skipped, symlink, cloud;
+    // Additional change detection for the optional persistent catalogue.
+    uint8_t special;
+    uint64_t change;
 } DLInfo;
 
 // All paths are UTF-8. Absolute paths use '/' internally, including on Windows.
@@ -28,6 +31,13 @@ DLDirectory *dl_open(const char *path, DLInfo *info);
 // The name remains valid until the next call or dl_close.
 int dl_next(DLDirectory *dir, DLInfo *info, const char **name);
 void dl_close(DLDirectory *dir);
+
+// Private, short-lived handoff between a desktop and its bundled scanner.
+// All writers and readers run on the same machine with the same native ABI.
+typedef struct DLInventory DLInventory;
+DLInventory *dl_inventory_open(const char *root);
+void dl_inventory_write(DLInventory *out, const char *directory, const char *name, const DLInfo *entry);
+void dl_inventory_close(DLInventory *out);
 #ifdef __cplusplus
 }
 #endif

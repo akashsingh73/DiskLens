@@ -110,6 +110,9 @@ void Window::preferences() {
     auto *cushion = check(visual, "Cushion shading", pref.cushion);
     auto *colors = combo(visual, "Colors", {"By top-level folder", "By depth"}, pref.byDepth);
     auto *scans = page("Scanning");
+    auto *startup = combo(scans, "On launch",
+                          {"Automatic (Scanner when empty, Library once saved)", "Library", "Scanner"},
+                          pref.startupView);
     auto *limit = number(scans, "Largest files to list", pref.limit, 10, 2000);
     limit->setSingleStep(10);
 #ifdef Q_OS_WIN
@@ -138,6 +141,7 @@ void Window::preferences() {
     pref.readCloud = cloud->currentIndex() == 0;
 #endif
     pref.appearance = appearance->currentIndex();
+    pref.startupView = startup->currentIndex();
     pref.binary = base->currentIndex();
     pref.decimals = places->value();
     pref.bars = bars->isChecked();

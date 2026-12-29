@@ -178,6 +178,8 @@ public final class DiskScan {
     }
 
     private func walk(_ rootPath: String, live: Bool, progress: (ProgressUpdate) -> Bool) throws {
+        let inventory = live ? dl_inventory_open(rootPath) : nil
+        defer { dl_inventory_close(inventory) }
         let root = Node(name: rootPath.split(separator: "/").last.map(String.init) ?? rootPath, parent: nil)
         root.rootPath = rootPath
         root.pending = true
@@ -237,6 +239,7 @@ public final class DiskScan {
             }
             defer { dl_close(cursor) }
             if id == 0 {
+                dl_inventory_write(inventory, path, "", &current)
                 visited.insert(FileKey(current))
                 expected.append(FileKey(current))
                 try report(0)
@@ -268,6 +271,7 @@ public final class DiskScan {
                     skipped += 1
                     continue
                 }
+                if inventory != nil { dl_inventory_write(inventory, path, raw, &info) }
                 let key = FileKey(info)
                 if info.directory != 0 {
                     guard visited.insert(key).inserted else { skipped += 1; continue }

@@ -60,6 +60,8 @@ static int metadata(int fd, const char *name, DLInfo *out) {
         out->links = sx.stx_nlink;
         out->directory = S_ISDIR(sx.stx_mode);
         out->symlink = S_ISLNK(sx.stx_mode);
+        out->special = !out->directory && !out->symlink && !S_ISREG(sx.stx_mode);
+        out->change = (uint64_t)sx.stx_ctime.tv_sec * 1000000000ULL + sx.stx_ctime.tv_nsec;
         out->size = out->directory ? 0 : (int64_t)sx.stx_size;
         out->allocated = (int64_t)sx.stx_blocks * 512;
         out->modified = sx.stx_mtime.tv_sec;
@@ -74,6 +76,12 @@ static int metadata(int fd, const char *name, DLInfo *out) {
     out->links = st.st_nlink;
     out->directory = S_ISDIR(st.st_mode);
     out->symlink = S_ISLNK(st.st_mode);
+    out->special = !out->directory && !out->symlink && !S_ISREG(st.st_mode);
+#ifdef __APPLE__
+    out->change = (uint64_t)st.st_ctimespec.tv_sec * 1000000000ULL + st.st_ctimespec.tv_nsec;
+#else
+    out->change = (uint64_t)st.st_ctim.tv_sec * 1000000000ULL + st.st_ctim.tv_nsec;
+#endif
     out->size = out->directory ? 0 : st.st_size;
     out->allocated = (int64_t)st.st_blocks * 512;
     out->modified = st.st_mtime;

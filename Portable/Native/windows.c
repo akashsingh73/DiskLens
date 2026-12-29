@@ -59,12 +59,46 @@ char *dl_absolute(const char *path) {
     return result;
 }
 
-// Reparse points include directory junctions and cloud placeholders. Do not
-// follow them or request content from a remote provider during a local scan.
-static int skip(DWORD attrs) {
+// Windows can disguise Cloud Files as ordinary files, hiding their reparse
+// tags even on a no-follow handle. Expose them only during a reader call,
+// including the checks that reject reparse points before file operations.
+typedef CHAR (NTAPI *SetPlaceholderMode)(CHAR);
+static SetPlaceholderMode setPlaceholderMode;
+
+static BOOL CALLBACK resolvePlaceholderMode(PINIT_ONCE once, PVOID param, PVOID *context) {
+    (void)once;
+    (void)param;
+    (void)context;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll) {
+        FARPROC proc = GetProcAddress(ntdll, "RtlSetThreadPlaceholderCompatibilityMode");
+        memcpy(&setPlaceholderMode, &proc, sizeof(proc));
+    }
+    return TRUE;
+}
+
+static int exposePlaceholders(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, resolvePlaceholderMode, NULL, NULL);
+    // PHCM_EXPOSE_PLACEHOLDERS, available since Windows 10 version 1709.
+    return setPlaceholderMode ? setPlaceholderMode(2) : -1;
+}
+
+static void restoreMode(int previous) {
+    if (previous >= 0) {
+        DWORD error = GetLastError();
+        setPlaceholderMode((CHAR)previous);
+        SetLastError(error);
+    }
+}
+
+static int needsRecall(DWORD attrs) {
     const DWORD recallOnOpen = 0x00040000, recallOnData = 0x00400000;
-    return !!(attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE |
-                       recallOnOpen | recallOnData));
+    return !!(attrs & (FILE_ATTRIBUTE_OFFLINE | recallOnOpen | recallOnData));
+}
+
+static int skip(DWORD attrs) {
+    return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) || needsRecall(attrs);
 }
 
 static int metadata(const wchar_t *path, DWORD attrs, DLInfo *info, int scanning) {
@@ -91,7 +125,9 @@ static int metadata(const wchar_t *path, DWORD attrs, DLInfo *info, int scanning
             FILE_ATTRIBUTE_TAG_INFO tag;
             if (GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) &&
                 (tag.ReparseTag & ~0x0000F000u) == 0x9000001Au) {
-                info->cloud = 1;
+                // Sync roots and fully populated folders carry Cloud Files
+                // tags too. Only defer listings that could recall content.
+                info->cloud = needsRecall(attrs | tag.FileAttributes);
                 info->skipped = 0;
             }
         }
@@ -102,6 +138,7 @@ static int metadata(const wchar_t *path, DWORD attrs, DLInfo *info, int scanning
         info->created = ((uint64_t)file.ftCreationTime.dwHighDateTime << 32) | file.ftCreationTime.dwLowDateTime;
         uint64_t ticks = ((uint64_t)file.ftLastWriteTime.dwHighDateTime << 32) | file.ftLastWriteTime.dwLowDateTime;
         info->modified = (int64_t)(ticks / 10000000) - 11644473600LL;
+        info->change = ticks;
         info->device = file.dwVolumeSerialNumber;
         // ReFS has 128-bit IDs. Keep both halves and use the same volume
         // serial even on file systems with only legacy 64-bit file indexes.
@@ -119,12 +156,14 @@ static int metadata(const wchar_t *path, DWORD attrs, DLInfo *info, int scanning
 int dl_inspect(const char *path, DLInfo *info) {
     wchar_t *input = wide(path);
     if (!input) return 0;
+    int previous = exposePlaceholders();
     int ok = metadata(input, GetFileAttributesW(input), info, 0);
+    restoreMode(previous);
     free(input);
     return ok;
 }
 
-static DLDirectory *open_dir(const char *path, DLInfo *info, int scanning, int read_cloud) {
+static DLDirectory *open_dir_impl(const char *path, DLInfo *info, int scanning, int read_cloud) {
     wchar_t *input = wide(path);
     if (!input) return NULL;
     DLDirectory *dir = calloc(1, sizeof(*dir));
@@ -160,6 +199,13 @@ static DLDirectory *open_dir(const char *path, DLInfo *info, int scanning, int r
     return dir;
 }
 
+static DLDirectory *open_dir(const char *path, DLInfo *info, int scanning, int read_cloud) {
+    int previous = exposePlaceholders();
+    DLDirectory *dir = open_dir_impl(path, info, scanning, read_cloud);
+    restoreMode(previous);
+    return dir;
+}
+
 DLDirectory *dl_open(const char *path, DLInfo *info) {
     return open_dir(path, info, 0, 0);
 }
@@ -168,7 +214,7 @@ DLDirectory *dl_scan_open(const char *path, DLInfo *info, int read_cloud) {
     return open_dir(path, info, 1, read_cloud);
 }
 
-int dl_next(DLDirectory *dir, DLInfo *info, const char **name) {
+static int next_entry(DLDirectory *dir, DLInfo *info, const char **name) {
     if (dir->search == INVALID_HANDLE_VALUE) return 0;
     for (;;) {
         if (!dir->first && !FindNextFileW(dir->search, &dir->entry))
@@ -182,6 +228,13 @@ int dl_next(DLDirectory *dir, DLInfo *info, const char **name) {
         wcscpy(dir->path + dir->prefix, file);
         return metadata(dir->path, dir->entry.dwFileAttributes, info, dir->scanning) ? 1 : 2;
     }
+}
+
+int dl_next(DLDirectory *dir, DLInfo *info, const char **name) {
+    int previous = exposePlaceholders();
+    int result = next_entry(dir, info, name);
+    restoreMode(previous);
+    return result;
 }
 
 void dl_close(DLDirectory *dir) {

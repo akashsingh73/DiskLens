@@ -1,5 +1,6 @@
 #include "Window.h"
 #include "AnalysisPlot.h"
+#include "LibraryPane.h"
 
 namespace {
 QLabel *label(QString text, QString name = {}) {
@@ -64,6 +65,16 @@ Window::Window() : model(pref, this), listing(pref, this), proxy(this) {
     auto *layout = new QVBoxLayout(body);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
+    quickScan = targetGrid(true);
+    library = new LibraryPane(pref, quickScan);
+    library->scan = [this](const QString &path) { scan(path); };
+    library->stateChanged = [this] { updateWorkspace(); };
+    library->catalogueChanged = [this] {
+        for (auto *widget : QApplication::topLevelWidgets()) {
+            auto *other = dynamic_cast<Window *>(widget);
+            if (other && other != this) other->library->reload();
+        }
+    };
     layout->addWidget(toolbar());
     split = new QSplitter;
     split->setHandleWidth(1);
@@ -78,11 +89,17 @@ Window::Window() : model(pref, this), listing(pref, this), proxy(this) {
     split->setStretchFactor(1, 1);
     const int side = QSettings().value("sidebar", int(width() * .26)).toInt();
     split->setSizes({side, width() - side});
-    layout->addWidget(split, 1);
+    workspaces = new QStackedWidget;
+    workspaces->addWidget(library);
+    workspaces->addWidget(split);
+    layout->addWidget(workspaces, 1);
     setupSearch();
     applyPrefs();
     connectUI();
     welcome("Choose a place to scan, or drop any folder onto this window.");
+    const bool openScanner =
+        pref.startupView == 2 || (pref.startupView == 0 && !Catalog::hasSavedSources(library->dbPath()));
+    showWorkspace(openScanner);
 }
 
 Window::~Window() {
@@ -90,10 +107,73 @@ Window::~Window() {
     stop();
 }
 
+void Window::closeEvent(QCloseEvent *event) {
+    if (!library->prepareClose()) {
+        event->ignore();
+        return;
+    }
+    QMainWindow::closeEvent(event);
+}
+
+bool Window::inScanner() const { return workspaces->currentWidget() == split; }
+
+void Window::showWorkspace(bool scanner) {
+    if (!scanner) closeSearch();
+    workspaceButtons->button(scanner ? 1 : 0)->setChecked(true);
+    scanTools->setVisible(scanner);
+    library->tools->setVisible(!scanner);
+    for (auto *shortcut : scannerShortcuts) shortcut->setEnabled(scanner);
+    workspaces->setCurrentWidget(scanner ? static_cast<QWidget *>(split) : library);
+    updateWorkspace();
+    if (scanner) {
+        fitTabs();
+        setPath();
+    }
+}
+
+void Window::updateWorkspace() {
+    workspaceButtons->button(0)->setText(library->updating() ? "Library …" : "Library");
+    workspaceButtons->button(1)->setText(scanning ? "Scanning …" : "Scanner");
+    quickScan->setEnabled(!scanning);
+    library->setScanning(scanning);
+    const bool indexed = library->contains(rootPath);
+    const bool failed = !incomplete && (!library->saveError.isEmpty() || !indexed);
+    saveScan->setVisible(!scanning && mainPages->currentIndex() == 1 && !model.nodes.isEmpty() &&
+                         (!incomplete || indexed));
+    saveScan->setEnabled(!library->busy());
+    saveScan->setText(library->saving() ? "Saving inventory…" : failed ? "Retry Inventory" :
+                      incomplete ? "Last Inventory" : "View Inventory");
+    saveScan->setToolTip(library->saving() ? "Saving file metadata in Library" :
+                         failed ? library->saveError + " Rescan to retry." :
+                         incomplete ? "Show the previous saved inventory" : "Open the saved files in Library");
+    QString name;
+    if (inScanner() && scanning) name = native(rootPath);
+    else if (inScanner() && mainPages->currentIndex() == 1 && !model.nodes.isEmpty())
+        name = model.nodes.first().name.isEmpty() ? native(rootPath) : model.nodes.first().name;
+    setWindowTitle(name.isEmpty() ? "DiskLens" : name + " — DiskLens");
+}
+
 QWidget *Window::toolbar() {
     auto *bar = frame("toolbar");
-    auto *l = new QHBoxLayout(bar);
-    l->setContentsMargins(10, 7, 10, 7);
+    auto *row = new QHBoxLayout(bar);
+    row->setContentsMargins(10, 8, 10, 8);
+    row->setSpacing(10);
+    auto *switcher = segments({"Library", "Scanner"}, workspaceButtons, 0);
+    workspaceButtons->button(0)->setObjectName("library");
+    workspaceButtons->button(1)->setObjectName("scanner");
+    workspaceButtons->button(0)->setToolTip("Saved inventories (Ctrl+Shift+L)");
+    workspaceButtons->button(1)->setToolTip("Live scan (Ctrl+Shift+S)");
+    for (auto b : workspaceButtons->buttons()) {
+        b->setAccessibleName(b->text());
+        b->setMinimumHeight(23);
+    }
+    connect(workspaceButtons, &QButtonGroup::idClicked, this, [this](int id) { showWorkspace(id == 1); });
+    row->addWidget(switcher);
+    row->addWidget(library->tools, 1);
+    scanTools = new QWidget;
+    auto *l = new QHBoxLayout(scanTools);
+    row->addWidget(scanTools, 1);
+    l->setContentsMargins(0, 0, 0, 0);
     l->setSpacing(7);
     scanButton = button("Scan  ▾", "open", "Scan a folder or disk (Ctrl+O)");
     action = button("Rescan", "action", "Rescan (Ctrl+R)");
@@ -113,8 +193,19 @@ QWidget *Window::toolbar() {
     l->addWidget(restore);
     connect(restore, &QPushButton::clicked, this, &Window::undo);
     l->addStretch();
+    saveScan = button("View Inventory", "saveScan", "Open this location in Library");
+    connect(saveScan, &QPushButton::clicked, this, [this] {
+        if (!incomplete && (!library->saveError.isEmpty() || !library->contains(rootPath))) {
+            scan(rootPath);
+            return;
+        }
+        showWorkspace(false);
+        library->openScan(rootPath);
+    });
+    l->addWidget(saveScan);
     searchButton = button("Search", "searchButton", "Search this scan (Ctrl+F)");
-    searchButton->setFixedWidth(181);
+    searchButton->setMinimumWidth(130);
+    searchButton->setMaximumWidth(181);
     auto *key = new QHBoxLayout(searchButton);
     key->setContentsMargins(0, 0, 9, 0);
     auto *shortcut = label("Ctrl+F", "caption");
@@ -122,7 +213,7 @@ QWidget *Window::toolbar() {
     key->addStretch();
     key->addWidget(shortcut);
     l->addWidget(searchButton);
-    l->addWidget(settings);
+    row->addWidget(settings);
     auto *menu = new QMenu(scanButton);
     scanButton->setMenu(menu);
     connect(menu, &QMenu::aboutToShow, this, [this, menu] {
@@ -309,14 +400,26 @@ QWidget *Window::welcomePage() {
     progress = new QProgressBar;
     progress->setRange(0, 0);
     progress->setFixedSize(300, 7);
-    targets = new QWidget;
-    auto *grid = new QGridLayout(targets);
+    targets = targetGrid(false);
+    for (QWidget *w : QList<QWidget *>{logo, title, message, progress, targets})
+        l->addWidget(w, 0, Qt::AlignCenter);
+    l->addStretch();
+    return page;
+}
+
+QWidget *Window::targetGrid(bool compact) {
+    auto *gridHost = new QWidget;
+    auto *grid = new QGridLayout(gridHost);
     grid->setContentsMargins(0, 6, 0, 0);
     grid->setSpacing(12);
     auto target = [&](int i, QString name, QString detail, Glyph icon, QString path) {
-        auto *b = button({}, i == 3 ? "start" : "quickTarget", name);
+        auto *b = button({}, i == 3 ? (compact ? "chooseQuickScan" : "start") : "quickTarget", name);
         b->setProperty("target", true);
-        b->setFixedSize(236, 106);
+        b->setFixedHeight(106);
+        if (compact)
+            b->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        else
+            b->setFixedWidth(236);
         auto *content = new QVBoxLayout(b);
         content->setContentsMargins(14, 12, 14, 12);
         content->setSpacing(2);
@@ -331,12 +434,14 @@ QWidget *Window::welcomePage() {
         content->addWidget(mark);
         content->addSpacing(6);
         content->addWidget(label(name, "heading"));
-        content->addWidget(label(fontMetrics().elidedText(detail, Qt::ElideMiddle, 205), "muted"));
+        auto *subtitle = label(fontMetrics().elidedText(detail, Qt::ElideMiddle, compact ? 168 : 205), "muted");
+        subtitle->setToolTip(detail);
+        content->addWidget(subtitle);
         for (auto *child : b->findChildren<QLabel *>())
             child->setAttribute(Qt::WA_TransparentForMouseEvents);
-        grid->addWidget(b, i / 2, i % 2);
+        grid->addWidget(b, compact ? 0 : i / 2, compact ? i : i % 2);
         if (i == 3)
-            start = b;
+            connect(b, &QPushButton::clicked, this, &Window::choose);
         else
             connect(b, &QPushButton::clicked, this, [this, path] { scan(path); });
     };
@@ -353,10 +458,7 @@ QWidget *Window::welcomePage() {
            pref.bytes(volume.bytesAvailable(), true) + " free of " + pref.bytes(volume.bytesTotal(), true),
            DiskIcon, volume.rootPath());
     target(3, "Choose Folder…", "Any folder or disk", DetailIcon, {});
-    for (QWidget *w : QList<QWidget *>{logo, title, message, progress, targets})
-        l->addWidget(w, 0, Qt::AlignCenter);
-    l->addStretch();
-    return page;
+    return gridHost;
 }
 QWidget *Window::workspace() {
     auto *page = new QWidget;
@@ -434,6 +536,7 @@ QWidget *Window::workspace() {
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setAlternatingRowColors(true);
     table->setShowGrid(false);
+    table->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     table->setWordWrap(false);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setSelectionMode(QAbstractItemView::ExtendedSelection);
@@ -487,7 +590,11 @@ void Window::resizeEvent(QResizeEvent *e) {
     });
 }
 bool Window::eventFilter(QObject *object, QEvent *e) {
-    if (e->type() == QEvent::MouseButtonPress && isActiveWindow()) {
+    if (e->type() == QEvent::Resize && object == table->viewport()) fitNameColumn();
+    if (object == this && e->type() == QEvent::WindowActivate && !scanning && !replacement &&
+        !trashHistory.isEmpty() && syncUndo())
+        refreshInPlace();
+    if (e->type() == QEvent::MouseButtonPress && isActiveWindow() && inScanner()) {
         auto button = static_cast<QMouseEvent *>(e)->button();
         if (button == Qt::BackButton || button == Qt::ForwardButton) {
             if (auto *widget = qobject_cast<QWidget *>(object); widget && widget->window() == this) {
@@ -564,7 +671,6 @@ void Window::connectUI() {
     });
     tick.setInterval(500);
     connect(&tick, &QTimer::timeout, this, &Window::displayProgress);
-    connect(start, &QPushButton::clicked, this, &Window::choose);
     connect(settings, &QPushButton::clicked, this, &Window::preferences);
     connect(action, &QPushButton::clicked, this, [this] {
         if (scanning) {
@@ -620,9 +726,11 @@ void Window::connectUI() {
             });
     connect(table->horizontalHeader(), &QHeaderView::sectionResized, this,
             [this](int column, int, int width) {
-                if (listView < 0 || column <= 0 || column >= listing.columns.size() || width < 72 ||
+                if (listView < 0 || column <= 0 || column >= listing.columns.size() ||
                     !table->updatesEnabled())
                     return;
+                fitNameColumn();
+                if (width < 72) return;
                 QSettings().setValue(QString("width/%1/%2").arg(listView).arg(listing.columns[column].field),
                                      width);
             });
@@ -632,6 +740,7 @@ void Window::connectUI() {
             auto *a = m.addAction(listing.columns[i].title, this, [this, i] {
                 bool hide = !table->isColumnHidden(i);
                 table->setColumnHidden(i, hide);
+                fitNameColumn();
                 QSettings().setValue(QString("columns/%1/%2").arg(listView).arg(listing.columns[i].field),
                                      hide);
             });
@@ -670,10 +779,13 @@ void Window::connectUI() {
         if (!scanning) choose();
     });
     shortcut("Ctrl+R", [this] {
-        if (!scanning && action->isEnabled()) action->click();
+        if (!inScanner()) library->reload();
+        else if (!scanning && action->isEnabled()) action->click();
     });
     shortcut("Ctrl+.", [this] {
-        if (scanning)
+        if (!inScanner())
+            library->cancel();
+        else if (scanning)
             action->click();
         else if (readingCloud)
             cancelRefresh();
@@ -681,50 +793,64 @@ void Window::connectUI() {
     shortcut("Ctrl+Shift+H", [this] {
         if (!scanning) scan(QDir::homePath());
     });
-    shortcut("Ctrl+F", [this] { openSearch(); });
-    shortcut("Ctrl+,", [this] { preferences(); });
-    shortcut("Ctrl+Shift+.", [this] {
-        pref.hidden = !pref.hidden;
-        changeSettings();
+    shortcut("Ctrl+Shift+L", [this] { showWorkspace(false); });
+    shortcut("Ctrl+Shift+S", [this] { showWorkspace(true); });
+    shortcut("Ctrl+F", [this] {
+        if (inScanner()) openSearch();
+        else library->find();
     });
+    shortcut("Ctrl+,", [this] { preferences(); });
     shortcut("Ctrl+N", [] {
         auto *w = new Window;
         w->setAttribute(Qt::WA_DeleteOnClose);
         w->show();
     });
     shortcut("Ctrl+Alt+N", newInstance);
-    shortcut("Ctrl+Shift+Up", [this] { enter(0); });
-    shortcut("Ctrl+[", [this] { back->click(); });
-    shortcut("Ctrl+]", [this] { forward->click(); });
-    shortcut("Ctrl+Up", [this] { up->click(); });
-    shortcut("Alt+Left", [this] { back->click(); });
-    shortcut("Alt+Right", [this] { forward->click(); });
-    shortcut("Alt+Up", [this] { up->click(); });
-    shortcut("Ctrl+Z", [this] {
+    auto scanShortcut = [this](QString keys, auto fn) {
+        auto *item = new QShortcut(QKeySequence(keys), this);
+        scannerShortcuts.append(item);
+        connect(item, &QShortcut::activated, this, fn);
+    };
+    scanShortcut("Ctrl+Shift+.", [this] {
+        pref.hidden = !pref.hidden;
+        changeSettings();
+    });
+    scanShortcut("Ctrl+Shift+Up", [this] { enter(0); });
+    scanShortcut("Ctrl+[", [this] { back->click(); });
+    scanShortcut("Ctrl+]", [this] { forward->click(); });
+    scanShortcut("Ctrl+Up", [this] { up->click(); });
+    scanShortcut("Alt+Left", [this] { back->click(); });
+    scanShortcut("Alt+Right", [this] { forward->click(); });
+    scanShortcut("Alt+Up", [this] { up->click(); });
+    scanShortcut("Ctrl+Z", [this] {
         if (!search->hasFocus()) undo();
     });
-    shortcut("Ctrl+Shift+C", [this] {
+    scanShortcut("Ctrl+Shift+C", [this] {
         QStringList paths;
         for (const auto &row : selection())
             if (!row.path.isEmpty()) paths << native(row.path);
         if (!paths.isEmpty()) QApplication::clipboard()->setText(paths.join('\n'));
     });
-    shortcut("Ctrl+Return", [this] {
+    scanShortcut("Ctrl+Return", [this] {
         const auto items = selection();
         if (items.size() == 1 && !items.first().key.isEmpty()) reveal(items.first());
     });
-    shortcut("Delete", [this] {
+    scanShortcut("Delete", [this] {
         if (tree->hasFocus() || table->hasFocus()) removeItems(selection(), false);
     });
-    shortcut("Shift+Delete", [this] {
+    scanShortcut("Shift+Delete", [this] {
         if (tree->hasFocus() || table->hasFocus()) removeItems(selection(), true);
     });
-    shortcut("Space", [this] {
+    scanShortcut("Space", [this] {
         auto items = selection();
         if (items.size() == 1 && !search->hasFocus()) preview(items.first());
     });
     for (int i = 0; i < names.size(); ++i)
-        shortcut("Ctrl+" + QString::number(i + 1), [this, i] { tabs->setCurrentIndex(i); });
+        shortcut("Ctrl+" + QString::number(i + 1), [this, i] {
+            if (model.nodes.isEmpty()) return;
+            showWorkspace(true);
+            tabs->setCurrentIndex(i);
+        });
 }
 
 void Window::choose() {

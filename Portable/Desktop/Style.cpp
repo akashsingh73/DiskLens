@@ -236,6 +236,7 @@ void Prefs::read() {
     bold = load("bold", 10, 0, 100);
     hideMB = load("hideMB", 0, 0, 1000000);
     appearance = load("appearance", 0, 0, 2);
+    startupView = load("startupView", 0, 0, 2);
     binary = s.value("binary", false).toBool();
     bars = s.value("bars", true).toBool();
     parentScale = s.value("parentScale", false).toBool();
@@ -263,6 +264,7 @@ void Prefs::write() const {
     s.setValue("bold", bold);
     s.setValue("hideMB", hideMB);
     s.setValue("appearance", appearance);
+    s.setValue("startupView", startupView);
     s.setValue("binary", binary);
     s.setValue("bars", bars);
     s.setValue("parentScale", parentScale);
@@ -293,6 +295,12 @@ QString Prefs::stylesheet() const {
         QFrame#scanIssue {background:transparent; border-top:1px solid @edge;}
         QLabel#caption, QLabel#searchStatus {color:@muted; font-size:11px;}
         QLabel#title {font-size:24px; font-weight:700;}
+        QLabel#libraryStats {font-size:19px; font-weight:600;}
+        QTabBar#libraryReports::tab {background:transparent; color:@muted; padding:7px 12px; border-radius:7px;}
+        QTabBar#libraryReports::tab:selected {color:@accent; background:@tint; font-weight:600;}
+        QTabBar#libraryReports::tab:hover:!selected {background:@chip;}
+        QTreeWidget#libraryRows::item {padding:7px 6px;}
+        QTreeWidget#libraryRows::item:hover:!selected {background:@chip;}
         QLabel#size {font-size:26px; font-weight:600;}
         QLabel#heading {font-weight:600;}
         QLabel#muted, QLabel#status {color:@muted; font-size:12px;}
@@ -304,6 +312,8 @@ QString Prefs::stylesheet() const {
         QPushButton:disabled {color:@off;}
         QPushButton:hover {background:@edge;}
         QPushButton:pressed {background:@tint;}
+        QPushButton#primary:enabled {background:#0676ee; color:white; font-weight:600;}
+        QPushButton#primary:hover {background:#0761cc;}
         QPushButton:focus {border:1px solid @accent;}
         QPushButton::menu-indicator {width:0;}
         QPushButton#plain, QPushButton#up, QPushButton#settings {background:transparent; padding:2px 5px;}

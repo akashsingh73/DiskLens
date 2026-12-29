@@ -42,7 +42,7 @@ QIcon glyph(Glyph kind, QColor color = {});
 QString fileGroup(const QString &extension);
 struct Prefs {
     int mode = OnDisk, unit = 0, decimals = 1, depth = 6, minTile = 6, limit = 100;
-    int bold = 10, hideMB = 0, appearance = 0;
+    int bold = 10, hideMB = 0, appearance = 0, startupView = 0;
     QColor barStart{"#7dbbff"}, barEnd{"#3478f6"};
     bool readCloud = true;
     bool binary = false, bars = true, parentScale = false, hidden = true, loose = true;

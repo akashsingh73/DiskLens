@@ -285,11 +285,33 @@ void Window::removeItems(QList<Row> items, bool permanent) {
     refreshInPlace();
     if (!error.isEmpty()) QMessageBox::information(this, "DiskLens", error);
 }
+bool Window::Trashed::alreadyRestored() const {
+    // A replacement at the same path (or a second hard link while the
+    // trashed file still exists) is a conflict, not an external restore.
+    return !QFileInfo::exists(location) && same(QFileInfo(original).absolutePath(), parentKey) &&
+           same(original, key);
+}
+
+bool Window::syncUndo() {
+    bool changed = false;
+    while (!trashHistory.isEmpty()) {
+        auto &batch = trashHistory.last();
+        if (batch.removeIf([](const Trashed &item) { return item.alreadyRestored(); })) changed = true;
+        if (!batch.isEmpty()) break;
+        trashHistory.removeLast();
+    }
+    restore->setVisible(!trashHistory.isEmpty());
+    return changed;
+}
+
 void Window::undo() {
     if (scanning || replacement || trashHistory.isEmpty()) return;
     const auto lastTrash = trashHistory.takeLast();
     QList<Trashed> failed;
     for (const auto &t : lastTrash) {
+        // A restore can also happen while the window stays active. Consume
+        // only this batch, even when every item has already been put back.
+        if (t.alreadyRestored()) continue;
         QFileInfo dest(t.original);
         if (dest.exists() || dest.isSymLink() || !same(dest.absolutePath(), t.parentKey) ||
             !same(t.location, t.key) || !QDir().rename(t.location, t.original)) {
@@ -305,11 +327,12 @@ void Window::undo() {
 #endif
     }
     if (!failed.isEmpty()) trashHistory.append(failed);
+    restore->setVisible(!trashHistory.isEmpty());
     if (failed.size() != lastTrash.size()) refreshInPlace();
     if (!failed.isEmpty())
         QMessageBox::warning(this, "Cannot undo",
                              "The original path is occupied, the item changed, or its location is "
-                             "unavailable. DiskLens left it in the trash.");
+                             "unavailable. No existing files were overwritten.");
 }
 
 namespace {

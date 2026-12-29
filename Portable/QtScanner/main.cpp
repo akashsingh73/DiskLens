@@ -136,12 +136,14 @@ QString extension(const QString &name) {
 // Names and filesystem identifiers come exclusively from the platform reader.
 template <class Visitor>
 bool enumerate(const QString &path, Folder &node, bool initial, bool readCloud, Visitor visit,
-               bool *interrupted = nullptr) {
+               bool *interrupted = nullptr, DLInventory *inventory = nullptr, bool root = false) {
     if (!initial && (node.pending || node.cloud)) return false;
     DLInfo info{};
     std::unique_ptr<DLDirectory, decltype(&dl_close)> dir(
         dl_scan_open(path.toUtf8().constData(), &info, readCloud), dl_close);
     if (!dir || (!node.key.isEmpty() && node.key != identity(info))) return false;
+    const auto utf8 = path.toUtf8();
+    if (root) dl_inventory_write(inventory, utf8.constData(), "", &info);
     if (initial) {
         node.key = identity(info);
         node.directoryBytes = info.allocated;
@@ -162,6 +164,7 @@ bool enumerate(const QString &path, Folder &node, bool initial, bool readCloud, 
             continue;
         }
         if (info.device != child.device || info.mount_id != child.mount_id) child.skipped = 1;
+        if (!child.skipped) dl_inventory_write(inventory, utf8.constData(), raw, &child);
         visit(child, QString::fromUtf8(raw));
     }
 }
@@ -207,6 +210,8 @@ class Scan {
         std::unique_ptr<char, decltype(&dl_free)> resolved(dl_absolute(input.toUtf8().constData()), dl_free);
         if (!resolved) return false;
         root = QString::fromUtf8(resolved.get());
+        std::unique_ptr<DLInventory, decltype(&dl_inventory_close)> inventory(
+            live ? dl_inventory_open(resolved.get()) : nullptr, dl_inventory_close);
         auto &first = nodes.emplace_back();
         first.name = root.section('/', -1, -1, QString::SectionSkipEmpty);
         if (first.name.isEmpty()) first.name = root;
@@ -309,7 +314,7 @@ class Scan {
                     ages[std::upper_bound(std::begin(bands), std::end(bands), days) - std::begin(bands)].add(
                         f);
                 },
-                live ? &incomplete : nullptr);
+                live ? &incomplete : nullptr, inventory.get(), i == 0);
             if (incomplete) break;
             node.pending = false;
             if (!ok) {

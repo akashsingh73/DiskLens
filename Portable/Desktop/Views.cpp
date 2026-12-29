@@ -30,6 +30,15 @@ Row Window::folderRow(int id) const {
     if (deltas.contains(id)) r.change = deltas[id];
     return r;
 }
+// Stretch the leading column into spare space, but scroll instead of
+// squeezing names down to the header's 72-pixel minimum for numeric fields.
+void Window::fitNameColumn() {
+    auto *h = table->horizontalHeader();
+    if (listView < 0 || !h->count()) return;
+    const int other = h->length() - h->sectionSize(0);
+    h->resizeSection(0, qMax(180, table->viewport()->width() - other));
+}
+
 void Window::displayList(QList<Column> headers, QList<Row> rows, int sort, QString noRows) {
     listView = -1;
     const int view = tabs->currentIndex();
@@ -48,7 +57,7 @@ void Window::displayList(QList<Column> headers, QList<Row> rows, int sort, QStri
             table->setItemDelegateForColumn(i, nullptr);
             old->deleteLater();
         }
-        h->setSectionResizeMode(i, !i ? QHeaderView::Stretch : QHeaderView::Interactive);
+        h->setSectionResizeMode(i, !i ? QHeaderView::Fixed : QHeaderView::Interactive);
         auto field = headers[i].field;
         table->setColumnHidden(
             i, i && prefs.value(QString("columns/%1/%2").arg(view).arg(field), false).toBool());
@@ -68,8 +77,9 @@ void Window::displayList(QList<Column> headers, QList<Row> rows, int sort, QStri
     table->setSortingEnabled(true);
     table->verticalHeader()->setDefaultSectionSize(view == Ages ? 43 : 28);
     table->scrollToTop();
-    table->setUpdatesEnabled(true);
     listView = view;
+    fitNameColumn();
+    table->setUpdatesEnabled(true);
     empty->setText(noRows);
     views->setCurrentWidget(listing.rows.isEmpty() ? static_cast<QWidget *>(empty) : table);
 }
@@ -82,7 +92,13 @@ void Window::details() {
         for (auto child : node.children)
             if (pref.hidden || !model.nodes[child].hidden) rows.append(folderRow(child));
     QList<Column> headers{{Name, "Name", 0}, onDisk, percent, sizeCol, fileCol, folderCol, modified, kind};
-    if (!deltas.isEmpty()) headers.insert(2, change);
+    if (!deltas.isEmpty()) {
+        // Share the cost of Change across the default widths. Explicit
+        // user widths still win in displayList, keyed by field, not index.
+        headers = {{Name, "Name", 0}, {Allocated, "On Disk", 92}, {Change, "Change", 90},
+                   {Share, "% of Parent", 110}, {Logical, "Size", 88}, {FileCount, "Files", 72},
+                   {FolderCount, "Folders", 76}, {Modified, "Modified", 134}, {Kind, "Kind", 86}};
+    }
     if (filesFor == id) {
         for (const auto &file : std::as_const(direct))
             if (pref.hidden || !file.hidden) rows.append(file);

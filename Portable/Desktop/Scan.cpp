@@ -1,4 +1,5 @@
 #include "Window.h"
+#include "LibraryPane.h"
 
 static QString scannerPath() {
     QString path = QApplication::applicationDirPath() + "/disklens-scan";
@@ -31,6 +32,7 @@ void Window::stop() {
     }
     process->deleteLater();
     process = nullptr;
+    inventoryStage.reset();
 }
 
 void Window::welcome(QString text) {
@@ -52,6 +54,7 @@ void Window::welcome(QString text) {
     searchButton->setEnabled(false);
     recent->setEnabled(true);
     refreshRecent();
+    updateWorkspace();
 }
 
 void Window::scan(QString path) {
@@ -103,13 +106,27 @@ void Window::scan(QString path) {
     message->setText(native(path));
     sidePages->setCurrentIndex(0);
     mainPages->setCurrentIndex(0);
-    setWindowTitle(native(path) + " — DiskLens");
+    showWorkspace(true);
     updating = false;
     elapsed.start();
     tick.start();
     process = new QProcess(this);
+    beginInventory(process);
     connectScanner();
     process->start(scannerPath(), {"--serve", "--live", "--top", QString::number(pref.limit), "--", path});
+}
+void Window::beginInventory(QProcess *helper) {
+    scanStarted = QDateTime::currentMSecsSinceEpoch();
+    inventoryStage = library->beginScan();
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.remove("DISKLENS_SCAN_STAGE");
+    if (inventoryStage->isValid()) env.insert("DISKLENS_SCAN_STAGE", inventoryStage->filePath("entries"));
+    helper->setProcessEnvironment(env);
+}
+void Window::saveInventory() {
+    const int gaps = summary["root"].toObject()["unreadable"].toInt() + summary["cloudFolders"].toInt() +
+                     summary["metadataErrors"].toInt() + summary["skipped"].toInt();
+    library->saveInventory(std::move(inventoryStage), rootPath, scanStarted, gaps);
 }
 void Window::connectScanner() {
     connect(process, &QProcess::readyReadStandardOutput, this, [this] {
@@ -158,7 +175,7 @@ void Window::receive(const QJsonObject &event) {
     if (op == "ready") {
         summary = event["summary"].toObject();
         rootPath = summary["root"].toObject()["path"].toString();
-        incomplete = event["summary"].toObject()["incomplete"].toBool();
+        incomplete = stopping || event["summary"].toObject()["incomplete"].toBool();
         duration = elapsed.elapsed();
         ++token;
         request("outline");
@@ -236,6 +253,7 @@ void Window::finishedScan() {
     updating = true;
     tick.stop();
     scanning = false;
+    incomplete = incomplete || stopping;
     stopping = false;
     action->setEnabled(true);
     model.root = rootPath;
@@ -246,13 +264,14 @@ void Window::finishedScan() {
     action->setToolTip("Rescan (Ctrl+R)");
     scanButton->setEnabled(true);
     searchButton->setEnabled(true);
-    restore->setVisible(!trashHistory.isEmpty());
+    syncUndo();
     sidePages->setCurrentIndex(1);
     mainPages->setCurrentIndex(1);
-    setWindowTitle((model.nodes.first().name.isEmpty() ? native(rootPath) : model.nodes.first().name) +
-                   " — DiskLens");
+    if (!incomplete) saveInventory();
+    else inventoryStage.reset();
+    updateWorkspace();
     restoreExpanded(expanded);
-    tree->setFocus();
+    if (inScanner()) tree->setFocus();
     if (!incomplete) remember();
     updateSummary();
     int id = 0;
@@ -500,6 +519,7 @@ void Window::stopKeepingResults() {
         action->setToolTip("Rescan (Ctrl+R)");
         action->setEnabled(true);
         scanButton->setEnabled(true);
+        updateWorkspace();
         updateSummary();
         showView();
         showStatus("Stopped early. Rescan to see all files.");
@@ -546,7 +566,8 @@ void Window::refreshInPlace(bool cloud) {
                 return failed();
         }
     });
-    QStringList args{"--serve", "--top", QString::number(pref.limit)};
+    beginInventory(replacement);
+    QStringList args{"--serve", "--live", "--top", QString::number(pref.limit)};
     if (cloud || summary["includedCloud"].toBool()) args << "--cloud";
     replacement->start(scannerPath(), args << "--" << rootPath);
 }
@@ -557,6 +578,7 @@ void Window::cancelRefresh() {
     old->kill();
     old->waitForFinished(1000);
     old->deleteLater();
+    inventoryStage.reset();
     readingCloud = false;
     pending.clear();
     nextSummary = {};
@@ -610,6 +632,7 @@ void Window::applyRefresh() {
     process->disconnect(this);
     connectScanner();
     summary = std::exchange(nextSummary, {});
+    saveInventory();
     model.replace(std::move(pending));
     pending.clear();
     filesFor = -1;
@@ -622,7 +645,7 @@ void Window::applyRefresh() {
     restoreExpanded(reopen);
     action->setEnabled(true);
     action->setText("Rescan");
-    restore->setVisible(!trashHistory.isEmpty());
+    syncUndo();
     restore->setEnabled(true);
     updateSummary();
     updating = false;

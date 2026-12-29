@@ -64,8 +64,12 @@ try {
         Invoke-BuildCommand ctest --test-dir $desktop -C Release --output-on-failure
         Invoke-BuildCommand cmake --install $desktop --config Release --prefix $dest
         Invoke-BuildCommand $deploy --release --no-translations (Join-Path $dest 'DiskLens.exe')
+        $drivers = Join-Path $dest 'sqldrivers'
+        New-Item -ItemType Directory -Path $drivers -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $QtDir 'plugins\sqldrivers\qsqlite.dll') -Destination $drivers -Force
     }
     Copy-Item -Path 'LICENSE','Portable\README.md' -Destination $dest -Force
+    Copy-Item -LiteralPath 'Library\README.md' -Destination (Join-Path $dest 'Library.md') -Force
     Write-Host "Built $dest\DiskLens.exe"
 } finally {
     $env:PATH = $oldPath

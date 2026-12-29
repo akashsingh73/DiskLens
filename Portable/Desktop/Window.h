@@ -1,6 +1,7 @@
 #pragma once
 #include "SpaceMap.h"
 class AnalysisPlot;
+class LibraryPane;
 
 class Window final : public QMainWindow {
   public:
@@ -13,8 +14,19 @@ class Window final : public QMainWindow {
     void dropEvent(QDropEvent *) override;
     void resizeEvent(QResizeEvent *) override;
     bool eventFilter(QObject *, QEvent *) override;
+    void closeEvent(QCloseEvent *) override;
 
   private:
+    LibraryPane *library;
+    QStackedWidget *workspaces;
+    QButtonGroup *workspaceButtons;
+    QWidget *scanTools, *quickScan;
+    QPushButton *saveScan;
+    QList<QShortcut *> scannerShortcuts;
+    void showWorkspace(bool scanner);
+    void updateWorkspace();
+    bool inScanner() const;
+    QWidget *targetGrid(bool compact);
     QWidget *toolbar();
     QWidget *sidebar();
     QWidget *workspace();
@@ -30,6 +42,8 @@ class Window final : public QMainWindow {
     void connectScanner();
     void refreshInPlace(bool cloud = false);
     void cancelRefresh();
+    void beginInventory(QProcess *helper);
+    void saveInventory();
     void applyRefresh();
     void updateSnapshot();
     QProcess *replacement = nullptr;
@@ -52,6 +66,7 @@ class Window final : public QMainWindow {
     void enter(int id, bool record = true);
     void step(int direction);
     void showView();
+    void fitNameColumn();
     void displayList(QList<Column> headers, QList<Row> rows, int sort = -1, QString empty = {});
     void details();
     void setupSearch();
@@ -102,6 +117,8 @@ class Window final : public QMainWindow {
     Listing listing;
     QSortFilterProxyModel proxy;
     QProcess *process = nullptr;
+    std::shared_ptr<QTemporaryDir> inventoryStage;
+    qint64 scanStarted = 0;
     QElapsedTimer elapsed;
     qint64 duration = 0;
     QJsonObject summary;
@@ -115,8 +132,10 @@ class Window final : public QMainWindow {
     QHash<int, qint64> deltas;
     struct Trashed {
         QString original, location, key, parentKey;
+        bool alreadyRestored() const;
     };
     QList<QList<Trashed>> trashHistory;
+    bool syncUndo();
     QSplitter *split;
     QStackedWidget *sidePages, *mainPages, *views;
     QListWidget *recent;
@@ -132,7 +151,7 @@ class Window final : public QMainWindow {
     QFrame *issuePanel, *chartBar, *changeSummary;
     QWidget *targets;
     QHBoxLayout *crumbs;
-    QPushButton *scanButton, *action, *back, *forward, *up, *settings, *unit, *difference, *start, *restore;
+    QPushButton *scanButton, *action, *back, *forward, *up, *settings, *unit, *difference, *restore;
     QLineEdit *search;
     QPushButton *searchButton;
     QFrame *searchPanel = nullptr;

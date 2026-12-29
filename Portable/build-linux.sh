@@ -20,6 +20,11 @@ name="DiskLens-linux-$(uname -m)"
 dest=".build/dist/$name"
 cmake --install "$desktop" --prefix "$PWD/$dest"
 cp LICENSE Portable/README.md "$dest/"
+cp Library/README.md "$dest/Library.md"
 strip "$dest/DiskLens" "$dest/disklens-scan"
-tar -czf "$dest.tar.gz" -C .build/dist "$name/DiskLens" "$name/disklens-scan" "$name/README.md" "$name/LICENSE" "$name/Inter-NOTICE.txt"
+files=("$name/DiskLens" "$name/disklens-scan" "$name/README.md" "$name/Library.md" "$name/LICENSE" "$name/Inter-NOTICE.txt")
+for item in disklens-cloud Cloud-NOTICES.txt; do
+    if [[ -f "$dest/$item" ]]; then files+=("$name/$item"); fi
+done
+tar -czf "$dest.tar.gz" -C .build/dist "${files[@]}"
 echo "Built $dest.tar.gz"

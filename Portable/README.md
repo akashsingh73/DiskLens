@@ -8,9 +8,10 @@ native directory readers and speak the same local protocol. The Windows developm
 the Swift scanner as well.
 
 **Preview status.** Both Ubuntu builds have been tested with a virtual display. The Windows x64 desktop,
-Qt scanner and Windows file reader were cross-compiled and tested together under Wine. A native
-Windows run, including NTFS junctions, permissions, cloud placeholders, the Swift build and Recycle
-Bin behavior, is still pending. Test with disposable files before using cleanup.
+Qt scanner and Windows file reader have run on Windows Server 2025 Evaluation under x64 emulation.
+The new Windows Library has been cross-compiled. The Windows Library runtime, Windows Swift build,
+Windows 10/11 and live sync providers still need testing.
+Test with disposable files before using cleanup.
 
 ## Run the Windows build
 
@@ -27,16 +28,55 @@ Choose the archive matching `uname -m` (`x86_64` or `aarch64`). These builds tar
 Install the Qt 6 runtime, then run the following in the folder containing your archive.
 
 ```sh
-sudo apt install libqt6widgets6t64 libqt6pdf6 qt6-qpa-plugins
+sudo apt install libqt6widgets6t64 libqt6pdf6 libqt6sql6-sqlite qt6-qpa-plugins
 tar -xzf "DiskLens-linux-$(uname -m).tar.gz"
 cd "DiskLens-linux-$(uname -m)"
 ./DiskLens
 ```
 
-Keep `DiskLens` and `disklens-scan` together. Both work without a Swift installation.
+Keep `DiskLens`, `disklens-scan` and `disklens-cloud` together. Both work without a Swift installation.
 The desktop app requires a graphical session. The command-line scanner also works on a server.
 
+## Library
+
+On a fresh install, DiskLens starts on **Scanner**. Once a source is saved, it starts on
+**Library → Overview** (configurable in Settings). Use **Scan Drive or Folder** or a **Quick scan** target.
+A completed scan saves its inventory automatically. **View Inventory** opens the saved listing.
+A rescan refreshes the same source. Scanning a subfolder only updates that subtree.
+Switch between **Library**
+(Ctrl+Shift+L) and **Scanner** (Ctrl+Shift+S) in the top left. You can browse the saved catalogue while
+a scan runs. Ctrl+F searches the active view. Double-click a saved source on Overview to open its
+inventory, then choose **Scan Now** to inspect the connected drive. **Update Index** refreshes its listing.
+
+Choose **Scan Drive or Folder** for a local folder, an entire drive or a synced Google Drive
+or OneDrive folder. For direct login, choose **Add Cloud**, sign in with Google Drive or
+OneDrive in your browser and repeat for each account. The bundled connector adds the default
+drive automatically. Use a desktop with an unlocked keyring or Windows Credential Manager.
+If Google blocks the retiring shared client, use **Use Google desktop client** to import a
+desktop OAuth JSON once. Existing rclone connections are optional.
+
+Use **Footprint** to compare folders and **Inventory** to search across drives. Double-click a
+folder to browse or a file for exact sizes and a copyable path. **Export CSV** saves every matching
+row, including subsequent pages. Select an individual source to rescan or verify.
+**Verify** reads unchecked local files for SHA-256 matches. Use the same physical disk ID for
+volumes on one device. **Protection** includes unchecked files and treats unlabelled copies as
+unconfirmed. Keep essential backups even when **Duplicates** shows matches.
+
+**More** exports and imports private `.disklens` snapshots. They contain paths, sizes,
+timestamps and any checksums. See the [Library guide](../Library/README.md) for limitations.
+In an extracted build, open the included `Library.md` file.
+The SQLite database lives under the user's Qt application data directory in
+`Library/catalogue.sqlite`. Use **Remove from Library** to forget a source. Clearing scan history
+leaves Library intact. A scan writes a private staging file under Library while the scanner
+reads directories. A background task publishes its metadata without walking the disk again.
+Wait for **View Inventory** before disconnecting the drive. The temporary directory is removed
+when the task finishes. The standalone CLI leaves the catalogue alone.
+Windows packages need `Qt6Sql.dll` and `sqldrivers/qsqlite.dll`.
+
 ## Build from source
+
+Install Go 1.26 or later to include the sign-in connector, or pass a prebuilt helper with
+`DISKLENS_CLOUD_HELPER`. The packaged builds already include this component.
 
 Run the commands below from the repository root or the extracted kit, where `Package.swift` lives.
 The scripts run a desktop test using temporary files. Swift builds also run the Swift tests.
@@ -48,7 +88,7 @@ Install [Swift for Linux](https://www.swift.org/install/linux/) (tested with Swi
 On Ubuntu 24.04, install the remaining build dependencies and run the script.
 
 ```sh
-sudo apt install clang binutils cmake ninja-build qt6-base-dev qt6-pdf-dev qt6-qpa-plugins
+sudo apt install clang binutils cmake ninja-build qt6-base-dev qt6-pdf-dev libqt6sql6-sqlite qt6-qpa-plugins
 bash Portable/build-linux.sh
 ".build/dist/DiskLens-linux-$(uname -m)/DiskLens"
 ```
@@ -92,7 +132,16 @@ The source builds include the scanner and Qt dependencies collected by
 [`windeployqt`](https://doc.qt.io/qt-6/windows-deployment.html). Keep the Visual C++ runtime installed
 for MSVC builds and the Swift runtime for Swift builds. There is no installer or signing step.
 
-For the first native run, scan a small local folder, then check a directory containing a hard link,
+For a Cloud Files regression test, run the following on a Windows system with an NTFS temporary
+directory. The test creates and unregisters a temporary sync root without connecting a provider.
+Pass the optional `-Smoke` path to test Read Now and file-operation safeguards as well. The test
+executable needs the same scanner and Qt libraries beside it.
+
+```powershell
+.\Portable\test-windows-cloud.ps1 -Scanner .\.build\dist\DiskLens-windows-x64-qt\disklens-scan.exe
+```
+
+For a manual check, scan a small local folder, then check a directory containing a hard link,
 a junction and a cloud-only folder. The hard link should count once and the junction should be
 skipped. With **Settings → Scanning → Skip until Read Now**, check that a Windows Cloud Files
 folder stays deferred until requested. Check Stop, Rescan and restore from the Recycle Bin on a
