@@ -418,9 +418,17 @@ struct LibraryStore: Sendable {
     }
 
     func edit(_ s: LibrarySource) throws {
+        let cleanName = s.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else {
+            throw LibraryError("Source name cannot be empty.")
+        }
+        let cleanPlace = s.place.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanProject = s.project.trimmingCharacters(in: .whitespacesAndNewlines)
         let db = try connect()
         try db.transaction {
-            try db.write("UPDATE sources SET name=?,place=?,project=? WHERE id=?", [s.name, s.place, s.project, s.id])
+            try db.write(
+                "UPDATE sources SET name=?,place=?,project=? WHERE id=?",
+                [cleanName, cleanPlace, cleanProject, s.id])
             try setDevice(s, in: db)
         }
     }

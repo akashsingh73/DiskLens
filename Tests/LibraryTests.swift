@@ -599,6 +599,23 @@ extension DiskLensTests {
             // FTS5 integrity check runs cleanly inside checkHealth().
             let postHealth = try store.checkHealth()
             c.expect(postHealth.ok && postHealth.details.contains("search index"), "checkHealth validates FTS5 search index")
+            // edit() rejects blank names and trims surrounding whitespace.
+            var badEdit = srcA
+            badEdit.name = "   "
+            do {
+                try store.edit(badEdit)
+                c.fail("blank source name accepted")
+            } catch is LibraryError { c.pass() }
+            var paddedEdit = srcA
+            paddedEdit.name = "  Drive A  "
+            paddedEdit.place = "  Shelf 1  "
+            try store.edit(paddedEdit)
+            let reloadedA = try store.snapshot().sources.first(where: { $0.id == srcA.id }).unwrap()
+            c.equal(reloadedA.name, "Drive A", "source name trimmed on edit")
+            c.equal(reloadedA.place, "Shelf 1", "source place trimmed on edit")
+            // Out-of-range offset returns empty rows with accurate totals instead of crashing.
+            let pastEnd = try store.compare(.init(page: .compare, compareSources: [srcA.id, srcB.id], offset: 9_999))
+            c.expect(pastEnd.rows.isEmpty && !pastEnd.more && pastEnd.totalMatches > 0, "compare handles out-of-range offset cleanly")
 
         } catch { c.fail("Library: \(error.localizedDescription) \(error)") }
     }

@@ -262,15 +262,25 @@ QByteArray connector(const QStringList &args, Progress &progress) {
     p.start(helperPath(), args);
     if (!p.waitForStarted())
         throw QString("The cloud connector could not start.");
-    while (!p.waitForFinished(150) && p.state() != QProcess::NotRunning) {
+    QByteArray output;
+    while (p.state() != QProcess::NotRunning || p.bytesAvailable() > 0) {
         if (progress.stop) {
             p.kill();
             p.waitForFinished();
             progress.check();
         }
+        p.waitForReadyRead(150);
+        output.append(p.readAllStandardOutput());
+        if (output.size() > 64 * 1024 * 1024) {
+            p.kill();
+            p.waitForFinished();
+            throw QString("Cloud connector response was unexpectedly large.");
+        }
     }
+    p.waitForFinished();
+    output.append(p.readAllStandardOutput());
     checkCloud(p);
-    return p.readAllStandardOutput();
+    return output;
 }
 Source login(Connection &db, const Request &request, Progress &progress) {
     auto provider = request.source.origin;
@@ -658,7 +668,7 @@ int verify(Connection &c, const Source &s, int mode, Progress &progress) {
                 continue;
             }
             c.query("UPDATE entries SET hash=?,checked=? WHERE rowid=? AND source=? AND path=? AND stamp=? "
-                    "AND EXISTS(SELECT 1 FROM sources WHERE id=? AND scanned=?)",
+                    "AND fresh=1 AND EXISTS(SELECT 1 FROM sources WHERE id=? AND scanned=?)",
                     {QString::fromLatin1(hash.result().toBase64()), QDateTime::currentSecsSinceEpoch(), cursor,
                      s.id, row[1], row[5], s.id, s.scanned});
             ++progress.files;
@@ -670,8 +680,8 @@ int verify(Connection &c, const Source &s, int mode, Progress &progress) {
 // Version 1 is a header, one JSON record per fresh entry and a checksum trailer.
 // Imports never become local paths or executable remote configurations.
 void exportIndex(Connection &c, const Source &s, const QString &path, Progress &progress) {
-    if (!s.scanned || QFileInfo::exists(path))
-        throw QString("Choose a new filename for this inventory.");
+    if (!s.scanned)
+        throw QString("Index this source before exporting.");
     c.query("BEGIN");
     auto current = c.query("SELECT scanned FROM sources WHERE id=?", {s.id});
     if (!current.next() || current.value(0).toLongLong() != s.scanned)
@@ -732,6 +742,8 @@ void importIndex(Connection &c, const QString &path, Progress &progress) {
     const QString invalid = "Incomplete or invalid DiskLens inventory.";
     QCryptographicHash hash(QCryptographicHash::Sha256);
     const auto first = file.readLine(8388608);
+    if (first.startsWith("DISKLENS-ENC-1"))
+        throw QString("This inventory is encrypted. Import it on macOS or re-export without a passphrase.");
     hash.addData(first);
     auto header = QJsonDocument::fromJson(first).object();
     auto id = header["id"].toString();

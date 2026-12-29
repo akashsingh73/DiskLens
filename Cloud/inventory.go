@@ -402,6 +402,7 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 				ID, Name, LastModifiedDateTime string
 				Size                           int64
 				Folder                         *struct{}
+				Root                           *struct{}
 				Deleted                        *struct{}
 				ParentReference                *struct {
 					Path string
@@ -426,6 +427,9 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 		for _, f := range *page.Value {
 			if f.ID == "" {
 				return deltaBatch{}, "", errIncomplete
+			}
+			if f.Root != nil {
+				continue
 			}
 			if f.Deleted != nil {
 				batch.Deleted = append(batch.Deleted, f.ID)

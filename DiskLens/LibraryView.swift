@@ -33,7 +33,10 @@ struct LibraryToolbar: View {
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField(
-                    model.query.page == .overview ? "Search all saved files and folders" : "Search indexed names and paths",
+                    model.query.page == .overview
+                        ? "Search all saved files and folders"
+                        : model.query.page == .compare
+                            ? "Filter compared paths" : "Search indexed names and paths",
                     text: Binding(
                         get: { model.query.text },
                         set: { value in

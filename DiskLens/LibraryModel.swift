@@ -143,7 +143,14 @@ final class LibraryModel: ObservableObject {
             guard !Task.isCancelled else { return }
             reading = false
             switch result {
-            case .success(let rows): report = rows
+            case .success(let rows):
+                if request.page == .files && request.offset > 0 && rows.rows.isEmpty && rows.matches > 0 {
+                    var reset = query
+                    reset.offset = 0
+                    query = reset
+                } else {
+                    report = rows
+                }
             case .failure(let problem): error = problem.localizedDescription
             }
         }

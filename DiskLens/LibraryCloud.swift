@@ -39,7 +39,12 @@ struct LibraryCloud {
             helper, ["login", provider] + (client.map { [$0.path] } ?? []), environment: nil,
             progress: progress, managed: true
         ) { data.append($0) }
-        let account = try JSONDecoder().decode(Account.self, from: data)
+        let account: Account
+        do {
+            account = try JSONDecoder().decode(Account.self, from: data)
+        } catch {
+            throw LibraryError("The cloud connector returned an unexpected account response. Try signing in again.")
+        }
         guard account.provider == provider else { throw LibraryError("Unexpected account provider.") }
         return account
     }
