@@ -77,6 +77,12 @@ final class ScanProgress: @unchecked Sendable {
     private var active: [Int: (path: String, since: Date)] = [:]
     private var cancelled = false
     private var waitingForReaders = 0
+    // Attached before workers start for both interactive scans and index jobs.
+    private var sink: LibrarySink?
+    var library: LibrarySink? {
+        get { lock.withLock { sink } }
+        set { lock.withLock { sink = newValue } }
+    }
 
     func add(files: Int, folders: Int, bytes: Int64, currentPath: String?) {
         lock.lock()

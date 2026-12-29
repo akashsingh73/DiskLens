@@ -40,6 +40,39 @@ final class CloudReadStatus: ObservableObject {
 /// Everything here runs on the main thread; the scan itself runs on background threads.
 @MainActor
 final class AppModel: ObservableObject {
+    // Each window has an independent scan and library query. Only the catalogue on disk is shared.
+    enum Workspace { case library, scanner }
+    @Published var workspace: Workspace = .library {
+        didSet {
+            if workspace == .library { search.isPresented = false }
+        }
+    }
+    let library: LibraryModel
+
+    func find() {
+        switch workspace {
+        case .library: library.searchRequested += 1
+        case .scanner: search.show()
+        }
+    }
+
+    enum InventoryState: Sendable {
+        case saved(LibraryQuery, partial: Bool)
+        case failed(String)
+    }
+    @Published private(set) var inventoryState: InventoryState?
+
+    func showScanInLibrary(_ path: String? = nil) {
+        // The committed source ID survives mount changes and Finder path aliases.
+        if case .saved(let query, _) = inventoryState {
+            library.query = query
+        } else if let path = path ?? result?.rootPath,
+                  let inventory = library.snapshot.inventory(for: path, device: result?.rootDevice) {
+            library.query = inventory
+        } else { return }
+        workspace = .library
+    }
+
     @Published private(set) var result: ScanResult?
     @Published private(set) var isScanning = false
     @Published private(set) var scanningName = ""
@@ -106,7 +139,17 @@ final class AppModel: ObservableObject {
     let status = ScanStatus()
     let search = SearchModel()
 
-    init() {
+    static func initialWorkspace(for store: LibraryStore) -> Workspace {
+        switch Prefs.startupViewValue {
+        case .library: return .library
+        case .scanner: return .scanner
+        case .automatic: return store.hasSavedSources() ? .library : .scanner
+        }
+    }
+
+    init(store: LibraryStore = .standard) {
+        library = LibraryModel(store: store)
+        workspace = Self.initialWorkspace(for: store)
         search.app = self
         refreshVolumes()
         checkFullDiskAccess()
@@ -151,6 +194,7 @@ final class AppModel: ObservableObject {
     /// The window is closing: stop the scan, the cloud folders and search, and stop listening.
     private func windowWillClose() {
         cancel()
+        library.close()
         stopReadingCloud()
         search.isPresented = false
         search.scanStarted()
@@ -212,12 +256,14 @@ final class AppModel: ObservableObject {
             NSSound.beep()
             return
         }
+        workspace = .scanner
         stopReadingCloud()
         readCloudWhenStopped = false
         let progress = ScanProgress()
         let inbox = ScanInbox()
         let started = Date()
         let topCount = Prefs.topFilesCountValue
+        let store = library.store
 
         search.scanStarted()
         activeProgress = progress
@@ -269,14 +315,33 @@ final class AppModel: ObservableObject {
                 MainActor.assumeIsolated { self?.resolved(path: path, name: name, expected: expected, access: access,
                                                           progress: progress) }
             }
+            // The catalogue is optional to the live analysis. A full or unavailable
+            // database should never prevent a user from finding what is using space.
+            let capture = Result {
+                try CloudFiles.withoutFetching { try LibraryCapture(store: store, path: path, name: name) }
+            }
+            progress.library = try? capture.get().sink
             let outcome = ScanEngine.stream(path: path, displayName: name, topCount: topCount, progress: progress,
                                             showTree: { tree in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated { self?.show(tree, progress: progress) }
                 }
             }, deliver: { inbox.add($0) })
+            progress.library = nil
+            let inventory: InventoryState?
+            if case .finished = outcome, !progress.isCancelled {
+                do {
+                    let stage = try capture.get()
+                    let destination = try CloudFiles.withoutFetching { try stage.finish(progress) }
+                    inventory = .saved(destination, partial: stage.sink.gaps > 0)
+                } catch {
+                    inventory = .failed(error.localizedDescription)
+                }
+            } else { inventory = nil }
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.finish(outcome, progress: progress, inbox: inbox) }
+                MainActor.assumeIsolated {
+                    self?.finish(outcome, progress: progress, inbox: inbox, inventory: inventory)
+                }
             }
         }
     }
@@ -300,6 +365,7 @@ final class AppModel: ObservableObject {
     private func show(_ tree: ScanResult, progress: ScanProgress) {
         guard progress === activeProgress else { return }
         liveScan = tree
+        inventoryState = nil
         install(tree)
     }
 
@@ -337,13 +403,20 @@ final class AppModel: ObservableObject {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Scan"
-        panel.message = "Choose a folder or disk to scan"
+        panel.message = "Scan a folder or disk. DiskLens saves its file names, paths, dates and sizes in Library on this Mac."
         if panel.runModal() == .OK, let url = panel.url {
             scan(path: url.path)
         }
     }
 
-    private func finish(_ outcome: ScanOutcome, progress: ScanProgress, inbox: ScanInbox) {
+    private func finish(_ outcome: ScanOutcome, progress: ScanProgress, inbox: ScanInbox,
+                        inventory: InventoryState? = nil) {
+        if case .saved(_, let partial) = inventory {
+            library.message = partial ? "Partial inventory saved for \(scanningName). Some folders couldn’t be read."
+                                      : "Inventory updated for \(scanningName)."
+            library.refresh()
+            NotificationCenter.default.post(name: LibraryModel.didChange, object: library)
+        }
         guard progress === activeProgress else { return }
         pollTask?.cancel()
         pollTask = nil
@@ -369,6 +442,12 @@ final class AppModel: ObservableObject {
             errorText = message
             showingError = true
         case .finished(let finished):
+            inventoryState = inventory
+            if case .failed(let reason) = inventory {
+                errorTitle = "Scan complete, inventory couldn’t be saved"
+                errorText = reason + "\n\nYour scan is still available. Rescan to retry the inventory update."
+                showingError = true
+            }
             finished.duration = Date().timeIntervalSince(finished.started)
             finished.isComplete = true
             complete(finished)
@@ -458,6 +537,9 @@ final class AppModel: ObservableObject {
         let links = scan.links
         let topCount = scan.topCount
         let now = scan.scanTime
+        let store = library.store
+        let path = scan.rootPath
+        let saved: String? = if case .saved(let query, _) = inventoryState { query.source } else { nil }
 
         cloudPoll?.cancel()
         cloudPoll = Task { @MainActor [weak self] in
@@ -473,10 +555,31 @@ final class AppModel: ObservableObject {
         }
 
         DiskThreads.start(qos: .utility) { [weak self] in
+            // Read only what the user requested from the provider. The initial
+            // local inventory remains available if this optional read stops.
+            let stage = saved.map { id in
+                Result { try CloudFiles.withoutFetching {
+                    try LibraryCapture(store: store, path: path, name: "", supplementing: id)
+                } }
+            }
+            progress.library = try? stage?.get().sink
             ScanEngine.readCloudFolders(folders, rootDevice: rootDevice, links: links, topCount: topCount,
                                         now: now, progress: progress, deliver: { inbox.add($0) })
+            progress.library = nil
+            let update = stage.map { stage in
+                Result { try CloudFiles.withoutFetching { try stage.get().finish(progress) } }
+            }
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.cloudFinished(progress: progress, inbox: inbox, scan: scan) }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if case .success = update {
+                        self.library.refresh()
+                        NotificationCenter.default.post(name: LibraryModel.didChange, object: self.library)
+                    } else if case .failure(let error) = update, self.cloudProgress === progress, !progress.isCancelled {
+                        self.library.error = "Couldn’t save the additional cloud listings. " + error.localizedDescription
+                    }
+                    self.cloudFinished(progress: progress, inbox: inbox, scan: scan)
+                }
             }
         }
         return true
@@ -671,7 +774,7 @@ final class AppModel: ObservableObject {
             let handled: Bool = MainActor.assumeIsolated {
                 let button = event.buttonNumber
                 guard button == 3 || button == 4, let self, event.window === self.window,
-                      self.result != nil, !self.isScanning else { return false }
+                      self.workspace == .scanner, self.result != nil, !self.isScanning else { return false }
                 if button == 3 { self.goBack() } else { self.goForward() }
                 return true
             }

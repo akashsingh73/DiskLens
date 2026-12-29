@@ -1,0 +1,1267 @@
+import AppKit
+import Combine
+import SwiftUI
+
+private func bytes(_ n: Int64) -> String { SizeFormat.bytes(n) }
+private func dateText(_ ms: Int64) -> String {
+    ms == 0
+        ? "Not indexed" : Date(timeIntervalSince1970: Double(ms) / 1000).formatted(date: .abbreviated, time: .shortened)
+}
+
+extension LibrarySource {
+    var symbol: String {
+        if isRemote { return "cloud" }
+        if isImported { return "shippingbox" }
+        return base.isEmpty ? "externaldrive" : "folder"
+    }
+    var status: String { isRemote ? "Cloud" : isImported ? "Snapshot" : online ? "Connected" : "Offline" }
+    var tint: Color { isRemote ? .blue : online ? .green : .secondary }
+    var canIndex: Bool { online || isRemote }
+    func fullPath(_ relative: String) -> String {
+        let root = onlinePath ?? path
+        return root + (root.hasSuffix("/") || root.hasSuffix(":") ? "" : "/") + relative
+    }
+}
+
+struct LibraryToolbar: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var scanner: AppModel
+    @FocusState private var searching: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField(
+                    model.query.page == .overview ? "Search all saved files and folders" : "Search indexed names and paths",
+                    text: Binding(
+                        get: { model.query.text },
+                        set: { value in
+                            guard value != model.query.text else { return }
+                            var q = model.query
+                            if q.page == .overview || q.page == .footprint || q.page == .history { q.page = .files }
+                            q.text = value
+                            q.offset = 0
+                            model.query = q
+                        })
+                ).textFieldStyle(.plain).focused($searching)
+                if !searching && model.query.text.isEmpty {
+                    Text("⌘F").font(.caption).foregroundStyle(.secondary)
+                } else if !model.query.text.isEmpty {
+                    Button {
+                        var q = model.query
+                        q.text = ""
+                        q.offset = 0
+                        model.query = q
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain).help("Clear search")
+                }
+            }.padding(.horizontal, 10).frame(height: 30)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.055)))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(searching ? Color.accentColor : .clear))
+                .frame(maxWidth: 430)
+            Spacer(minLength: 0)
+            Menu {
+                Button("Set up labelled sources…") { model.choose() }
+                Button("Import saved inventory…") { model.importInventory() }
+            } label: {
+                Label("More", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+            }.fixedSize().help("Set up multiple sources or import an inventory").disabled(model.busy)
+            Button {
+                model.cloud()
+            } label: {
+                Label("Add Cloud", systemImage: "cloud.badge.plus")
+            }
+            .disabled(model.busy)
+            Button {
+                scanner.chooseFolder()
+            } label: {
+                Label("Scan Drive or Folder", systemImage: "viewfinder")
+            }
+            .buttonStyle(.borderedProminent).disabled(scanner.isScanning)
+            .help("Scan a location and save its inventory on this Mac (⌘O)")
+        }.padding(.horizontal, 18)
+        .onChange(of: model.searchRequested) { _, _ in searching = true }
+    }
+}
+
+struct LibraryView: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var scanner: AppModel
+    private var filter: String { model.filter }
+    private let clock = Timer.publish(every: 0.3, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+                .frame(width: 235)
+                .background(.bar)
+            Divider()
+            VStack(spacing: 0) {
+                if model.loading {
+                    ProgressView("Opening Library…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if model.query.page == .overview {
+                    LibraryOverview(model: model, scanner: scanner)
+                } else if model.snapshot.sources.isEmpty {
+                    welcome
+                } else {
+                    content
+                }
+                footer
+            }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onReceive(clock) { _ in model.tick() }
+        .sheet(item: $model.sheet) { item in LibraryForm(model: model, scanner: scanner, item: item) }
+        .alert("Library", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+            Button("OK") { model.error = nil }
+        } message: {
+            Text(model.error ?? "")
+        }
+        .alert(
+            "Remove “\(model.removing?.name ?? "")” from Library?",
+            isPresented: Binding(
+                get: { model.removing != nil }, set: { if !$0 { model.removing = nil } })
+        ) {
+            Button("Cancel", role: .cancel) {}
+            Button(model.removing?.managedProvider != nil ? "Sign out and remove index" : "Remove from Library",
+                   role: .destructive) {
+                if let source = model.removing { model.forget(source) }
+            }
+        } message: {
+            Text(
+                model.removing?.managedProvider != nil
+                    ? "This signs out of this account on this Mac and removes its local index. Your cloud files stay where they are. Manage the app grant separately in your provider’s settings."
+                    : "This removes the saved paths, checks and history from this catalogue. All original files stay where they are."
+            )
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(LibraryPage.allCases) { page in
+                let selected = model.query.page == page && model.query.source.isEmpty
+                Button {
+                    model.show(page)
+                } label: {
+                    HStack {
+                        Image(systemName: page.symbol).foregroundStyle(Color.accentColor).frame(width: 20)
+                            .accessibilityHidden(true)
+                        Text(page.rawValue)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 9).frame(height: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7).fill(Color.accentColor.opacity(selected ? 0.15 : 0))
+                    )
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityLabel(page.rawValue)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityRemoveTraits(selected ? [] : .isSelected)
+            }
+            Divider().padding(.vertical, 8)
+            HStack {
+                Text("Sources").font(.headline)
+                Text(String(model.snapshot.sources.count)).foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    model.refresh()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }.buttonStyle(.plain).help("Refresh connections and saved data (⌘R)")
+            }.padding(.horizontal, 9)
+            if model.snapshot.sources.isEmpty && !model.loading {
+                Text("Scanned drives and cloud accounts will appear here.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true).padding(9)
+            }
+            if model.snapshot.sources.count > 6 {
+                TextField("Filter sources", text: $model.filter).textFieldStyle(.roundedBorder).padding(.vertical, 4)
+            }
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(
+                        model.snapshot.sources.filter {
+                            filter.isEmpty || model.snapshot.sources.count <= 6
+                                || [$0.name, $0.place, $0.device, $0.path].joined(separator: " ")
+                                    .localizedCaseInsensitiveContains(filter)
+                        }
+                    ) { s in
+                        Button {
+                            model.show(model.query.page == .footprint ? .footprint : .files, source: s.id)
+                            if s.isRemote { model.logical = true }
+                        } label: {
+                            HStack(spacing: 9) {
+                                Image(systemName: s.symbol).frame(width: 18).foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(s.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                                    Text(
+                                        s.scanned == 0
+                                            ? "Not indexed" : s.status + (s.place.isEmpty ? "" : " · " + s.place)
+                                    )
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Spacer(minLength: 2)
+                                if s.gaps != 0 {
+                                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                                } else {
+                                    Circle().fill(s.tint).frame(width: 7, height: 7)
+                                }
+                            }
+                            .padding(.horizontal, 9).padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7).fill(
+                                    Color.accentColor.opacity(model.query.source == s.id ? 0.15 : 0))
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help(s.location + " · " + dateText(s.scanned))
+                        .accessibilityAddTraits(model.query.source == s.id ? .isSelected : [])
+                        .contextMenu { sourceMenu(s) }
+                    }
+                }
+            }
+            if !model.snapshot.sources.isEmpty {
+                Divider()
+                Text(
+                    "\(model.snapshot.sources.filter(\.online).count) connected · \(model.snapshot.sources.filter(\.isRemote).count) cloud"
+                )
+                .font(.caption).foregroundStyle(.secondary).padding(7)
+            }
+        }.padding(10)
+    }
+
+    private var welcome: some View {
+        VStack(spacing: 20) {
+            HStack(alignment: .center, spacing: 14) {
+                ForEach(["externaldrive.fill", "folder.fill", "cloud.fill"], id: \.self) { icon in
+                    IconBadge(systemImage: icon, tint: icon == "folder.fill" ? .teal : .blue, size: 58)
+                }
+            }
+            Text("Find your files across drives").font(.title.weight(.semibold))
+            Text("Scan a drive or folder once. Its files appear here automatically and stay searchable offline.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 404)
+            HStack(spacing: 12) {
+                Button("Scan Drive or Folder…") { scanner.chooseFolder() }
+                    .buttonStyle(.borderedProminent).disabled(scanner.isScanning)
+                Button("Add Cloud…") { model.cloud() }
+            }.controlSize(.large).disabled(model.busy)
+            Label("Your catalogue stays on this Mac. Verification is optional.", systemImage: "lock")
+                .font(.callout).foregroundStyle(.secondary)
+            Button("Import an inventory from another computer…") { model.importInventory() }
+                .buttonStyle(.link).disabled(model.busy)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder private var content: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.selection?.name ?? model.query.page.rawValue)
+                        .font(.title2.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                    if let s = model.selection {
+                        Text(s.status + " · " + dateText(s.scanned) + " · " + s.location)
+                            .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(s.path)
+                    } else {
+                        Text(
+                            "\(model.snapshot.sources.filter { $0.scanned > 0 }.count) of \(model.snapshot.sources.count) sources indexed · \(bytes(model.snapshot.capacity)) registered volume capacity"
+                        )
+                        .foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 6)
+                if let s = model.selection {
+                    if let root = s.onlinePath {
+                        let path = model.query.folder.map { s.fullPath($0) } ?? root
+                        Button(model.query.folder == nil ? "Scan Now" : "Scan Folder") { scanner.scan(path: path) }
+                            .disabled(scanner.isScanning).help("Analyze disk usage and update the inventory for " + path)
+                    }
+                    if s.isRemote {
+                        Button("Refresh Cloud") { model.index([s]) }.disabled(model.busy)
+                    }
+                    Menu {
+                        sourceMenu(s)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }.fixedSize()
+                } else {
+                    Button {
+                        model.index(model.eligible)
+                    } label: {
+                        Label("Rescan connected", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(model.busy || model.eligible.isEmpty)
+                }
+                Button {
+                    model.sheet = .verify(model.eligible)
+                } label: {
+                    Label("Verify", systemImage: "checkmark.seal")
+                }
+                .disabled(model.busy || model.eligible.isEmpty)
+            }
+            if let s = model.selection {
+                Picker("Report", selection: Binding(get: { model.query.page }, set: { model.show($0, source: s.id) })) {
+                    ForEach(LibraryPage.allCases.filter { $0 != .overview }) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden()
+            }
+            if model.snapshot.sources.contains(where: {
+                $0.gaps > 0 && model.includes($0.id)
+            }) {
+                Label(
+                    "Partial coverage. Some folders were unavailable. Previous entries may be out of date.",
+                    systemImage: "exclamationmark.triangle"
+                )
+                .foregroundStyle(.orange).font(.callout)
+            }
+            switch model.query.page {
+            case .footprint: LibraryFootprint(model: model)
+            case .history: LibraryTimeline(model: model)
+            default: LibraryFiles(model: model)
+            }
+        }
+        .padding(.horizontal, 20).padding(.top, 15)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder func sourceMenu(_ s: LibrarySource) -> some View {
+        Button("Edit source…") { model.sheet = .source(s, false) }.disabled(model.busy)
+        Button("View inventory") { model.show(.files, source: s.id) }
+        if let path = s.onlinePath {
+            Button("Scan Now") { scanner.scan(path: path) }.disabled(scanner.isScanning)
+        }
+        if s.canIndex {
+            Button(s.isRemote ? "Refresh cloud index" : "Update Inventory Only") { model.index([s]) }.disabled(model.busy)
+        }
+        if let provider = s.managedProvider {
+            Button("Sign in again…") { model.login(provider) }.disabled(model.busy)
+        }
+        Button("Copy location") { model.copy(s.onlinePath ?? s.path) }
+        Button("Export inventory…") { model.saveInventory(s) }.disabled(model.busy || s.scanned == 0)
+        Divider()
+        Button(s.managedProvider != nil ? "Sign out and remove index…" : "Remove from Library…", role: .destructive) {
+            model.removing = s
+        }.disabled(model.busy)
+    }
+
+    private var footer: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 8) {
+                if model.busy {
+                    ProgressView().controlSize(.small)
+                    Text(model.activity).fontWeight(.medium).lineLimit(1)
+                    Text(model.detail).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Stop") { model.stop() }.controlSize(.small)
+                } else {
+                    Image(systemName: "internaldrive")
+                    Text(model.message.isEmpty ? "Scans save automatically on this Mac · Totals include copies" : model.message)
+                    Spacer()
+                }
+            }.font(.callout).padding(.horizontal, 16).frame(height: 36)
+        }
+    }
+}
+
+/// The launch page uses the saved summaries. No files are walked just to open a window.
+private struct LibraryOverview: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var scanner: AppModel
+    private var sources: [LibrarySource] { model.snapshot.sources }
+    private var totals: LibrarySnapshot.Usage { model.snapshot.totals }
+    private var hasIndex: Bool { sources.contains { $0.scanned > 0 } }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 23) {
+                HStack {
+                    Text("Storage overview").font(.title.weight(.semibold))
+                    Spacer()
+                    if !sources.isEmpty {
+                        Button { model.show(.files) } label: {
+                            Label("View Inventory", systemImage: "doc.text.magnifyingglass")
+                        }
+                    }
+                }
+                if hasIndex {
+                    HStack(spacing: 18) {
+                        metric("Logical size", bytes(totals.logical), "doc.on.doc", .blue)
+                        Divider()
+                        metric("On disk", bytes(totals.disk), "externaldrive", .teal)
+                        Divider()
+                        metric("Indexed files", totals.files.formatted(), "doc", .purple)
+                        Divider()
+                        metric("Sources", sources.count.formatted(), "square.stack.3d.up", .orange)
+                    }.fixedSize(horizontal: false, vertical: true).card(padding: 18)
+                } else if let volume = scanner.startupVolume, volume.total > 0 {
+                    startupDisk(volume)
+                }
+                quickScan
+                if sources.isEmpty { gettingStarted } else { locations }
+            }
+            .padding(26).frame(maxWidth: 1220)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func metric(_ title: String, _ value: String, _ symbol: String, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol).foregroundStyle(color)
+                Text(title).foregroundStyle(.secondary)
+            }.font(.callout)
+            Text(value).font(.system(size: 23, weight: .semibold, design: .rounded)).monospacedDigit()
+                .minimumScaleFactor(0.7)
+        }.frame(maxWidth: .infinity, alignment: .leading).lineLimit(1)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
+            .accessibilityValue(value)
+    }
+
+    private func startupDisk(_ volume: AppModel.VolumeInfo) -> some View {
+        let used = max(0, volume.total - volume.available)
+        return HStack(spacing: 16) {
+            IconBadge(systemImage: "internaldrive.fill", size: 46)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(DisplayNames.startupDisk).font(.headline)
+                    Spacer()
+                    Text("\(bytes(volume.available)) available of \(bytes(volume.total))")
+                        .monospacedDigit().foregroundStyle(.secondary)
+                }.lineLimit(1)
+                GeometryReader { bounds in
+                    Capsule().fill(Color.accentColor)
+                        .frame(width: bounds.size.width * min(1, CGFloat(used) / CGFloat(volume.total)))
+                }.frame(height: 9).background(Capsule().fill(Color.secondary.opacity(0.15)))
+                    .help("\(bytes(used)) used")
+            }
+        }.card(padding: 18)
+    }
+
+    private var quickScan: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Text("Quick scan").font(.title3.weight(.semibold))
+                Spacer()
+                if scanner.isScanning || scanner.result != nil {
+                    Button {
+                        scanner.workspace = .scanner
+                    } label: {
+                        Label(scanner.isScanning ? "Scanning \(scanner.scanningName)…" : "Return to scan",
+                              systemImage: "arrow.right.circle")
+                    }.buttonStyle(.link).lineLimit(1)
+                }
+                if !scanner.recentScans.isEmpty {
+                    Menu("Recent Scans") {
+                        ForEach(scanner.recentScans, id: \.path) { entry in
+                            Button(PathDisplay.friendly(entry.path)) { scanner.scan(path: entry.path) }
+                        }
+                    }.fixedSize().disabled(scanner.isScanning)
+                }
+            }
+            HStack(spacing: 10) {
+                ForEach(Array(AppModel.quickTargets.enumerated()), id: \.element.id) { i, target in
+                    TargetCard(title: target.title,
+                               subtitle: target.path == "/" ? "Startup disk" : (target.path as NSString).abbreviatingWithTildeInPath,
+                               systemImage: target.systemImage + ".fill", tint: Theme.color([0, 4, 5][i % 3])) {
+                        scanner.scan(path: target.path)
+                    }
+                }
+                TargetCard(title: "Choose Folder…", subtitle: "Any folder or disk",
+                           systemImage: "folder.badge.plus", tint: Theme.color(1)) { scanner.chooseFolder() }
+            }.disabled(scanner.isScanning)
+        }
+    }
+
+    private var gettingStarted: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Search your drives offline").font(.title3.weight(.semibold))
+            Text("Every scan saves file names, paths, dates and sizes on this Mac. Rescan to update them.")
+                .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                addSource("Scan a drive or folder", "Local disks, external drives and synced folders",
+                          "externaldrive", .teal) { scanner.chooseFolder() }.disabled(scanner.isScanning)
+                addSource("Connect cloud storage", "Google Drive and OneDrive accounts",
+                          "cloud.fill", .blue) { model.cloud() }
+            }.disabled(model.busy)
+            Button("Import a saved inventory…") { model.importInventory() }
+                .buttonStyle(.link).disabled(model.busy)
+        }
+    }
+
+    private func addSource(_ title: String, _ detail: String, _ icon: String, _ tint: Color,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                IconBadge(systemImage: icon, tint: tint, size: 36)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).fontWeight(.semibold)
+                    Text(detail).font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+            }.card(padding: 16).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    private var locations: some View {
+        let usage = model.snapshot.usage
+        let sorted = sources.sorted { (usage[$0.id]?.logical ?? 0) > (usage[$1.id]?.logical ?? 0) }
+        return LazyVStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Saved sources").font(.title3.weight(.semibold))
+                Spacer()
+                Button("Compare sizes") {
+                    model.logical = true
+                    model.byDrive = true
+                    model.show(.footprint)
+                }.buttonStyle(.link)
+            }.padding(.bottom, 10)
+            if !model.snapshot.contained.isEmpty {
+                Text("Drive sizes include their saved folders. Overview totals count each file once.")
+                    .font(.caption).foregroundStyle(.secondary).padding(.bottom, 8)
+            }
+            ForEach(sorted) { source in
+                Divider()
+                location(source, usage[source.id] ?? LibrarySnapshot.Usage())
+            }
+        }
+    }
+
+    private func location(_ source: LibrarySource, _ usage: LibrarySnapshot.Usage) -> some View {
+        HStack(spacing: 14) {
+            IconBadge(systemImage: source.symbol, tint: source.tint, size: 32)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(source.name).fontWeight(.medium)
+                Text(source.location).font(.caption).foregroundStyle(.secondary)
+            }.lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(source.gaps > 0 ? "Partial · " + source.status : source.status)
+                    .foregroundStyle(source.gaps > 0 ? .orange : source.tint)
+                Text(dateText(source.scanned)).font(.caption).foregroundStyle(.secondary)
+                    .help("Latest inventory update, including scans of individual folders")
+            }.frame(width: 153, alignment: .leading)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(source.scanned == 0 ? "—" : bytes(usage.logical)).fontWeight(.medium)
+                Text(SizeFormat.count(Int(usage.files), "file")).font(.caption).foregroundStyle(.secondary)
+            }.frame(width: 105, alignment: .trailing).monospacedDigit().help("Logical size at last index")
+            Group {
+                if let path = source.onlinePath {
+                    Button("Scan Now") { scanner.scan(path: path) }.disabled(scanner.isScanning)
+                } else if source.isRemote {
+                    Button("Refresh") { model.index([source]) }.disabled(model.busy)
+                } else {
+                    Color.clear.frame(height: 1)
+                }
+            }.frame(width: 88, alignment: .trailing)
+            Button("Inventory") {
+                if source.isRemote { model.logical = true }
+                model.show(.files, source: source.id)
+            }.help("Browse " + source.name)
+        }.padding(.vertical, 12)
+    }
+}
+
+private struct LibraryGroup: Identifiable {
+    let id: String, title: String, parts: [LibraryPart]
+    let bytes: Int64, count: Int64
+    let source: LibrarySource?
+    var locations: Int { Set(parts.map(\.source)).count }
+}
+
+private struct LibraryFootprint: View {
+    @ObservedObject var model: LibraryModel
+    private var byDrive: Bool { model.byDrive && model.selection == nil }
+
+    private func groups(_ parts: [LibraryPart]) -> [LibraryGroup] {
+        var buckets = Dictionary(grouping: parts) { byDrive ? $0.source : $0.project }
+        let map = Dictionary(uniqueKeysWithValues: model.snapshot.sources.map { ($0.id, $0) })
+        if byDrive {
+            for s in model.snapshot.sources where buckets[s.id] == nil { buckets[s.id] = [] }
+        }
+        return buckets.map { id, list in
+            let source = byDrive ? map[id] : nil
+            return LibraryGroup(
+                id: id, title: source?.name ?? id, parts: list,
+                bytes: list.reduce(0) { $0 + (model.logical ? $1.logical : $1.disk) },
+                count: list.reduce(0) { $0 + $1.files }, source: source)
+        }.sorted { $0.bytes == $1.bytes ? $0.title < $1.title : $0.bytes > $1.bytes }
+    }
+
+    var body: some View {
+        let parts = model.parts
+        let groups = groups(parts)
+        let total = groups.reduce(Int64(0)) { $0 + $1.bytes }
+        let count = groups.reduce(Int64(0)) { $0 + $1.count }
+        let cloud = parts.reduce(Int64(0)) { $0 + $1.placeholders }
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(bytes(total)).font(.system(size: 29, weight: .semibold, design: .rounded)).monospacedDigit()
+                Text(model.logical ? "logical size" : "on disk").foregroundStyle(.secondary)
+                Spacer()
+                Picker("Measurement", selection: $model.logical) {
+                    Text("On disk").tag(false)
+                    Text("Logical size").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 174)
+            }
+            GeometryReader { bounds in
+                HStack(spacing: 0) {
+                    ForEach(Array(groups.prefix(12).enumerated()), id: \.element.id) { i, group in
+                        Rectangle().fill(Theme.color(i))
+                            .frame(width: bounds.size.width * CGFloat(group.bytes) / CGFloat(max(1, total)))
+                            .help(group.title + " · " + bytes(group.bytes))
+                    }
+                }
+            }.frame(height: 17).background(Color.secondary.opacity(0.13)).clipShape(RoundedRectangle(cornerRadius: 5))
+            Text(
+                SizeFormat.count(Int(count), "file") + " · \(SizeFormat.count(Int(cloud))) cloud entries · "
+                    + (model.logical ? "Includes cloud sizes and copies" : "Cloud-only contents use no local space")
+            )
+            .font(.callout).foregroundStyle(.secondary)
+        }.card(padding: 17)
+        HStack {
+            if model.selection == nil {
+                Picker("Group by", selection: $model.byDrive) {
+                    Text("By project").tag(false)
+                    Text("By source").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 192)
+            } else {
+                Text("Projects").font(.headline)
+            }
+            Spacer()
+            Text("Files").frame(width: 88, alignment: .trailing)
+            Text(model.logical ? "Logical size" : "On disk").frame(width: 100, alignment: .trailing)
+            Text("Share").frame(width: 64, alignment: .trailing)
+        }.foregroundStyle(.secondary).padding(.horizontal, 12)
+        if groups.isEmpty {
+            Spacer()
+            Text(model.selection?.scanned == 0 ? "This source hasn’t been indexed yet." : "No indexed folders to show.")
+                .foregroundStyle(.secondary).frame(maxWidth: .infinity)
+            Spacer()
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(groups.enumerated()), id: \.element.id) { i, group in
+                        groupRow(group, i, total)
+                    }
+                }
+            }
+        }
+    }
+
+    private func groupRow(_ group: LibraryGroup, _ i: Int, _ total: Int64) -> some View {
+        let key = (byDrive ? "s" : "p") + group.id
+        let open = model.expanded.contains(key)
+        return VStack(spacing: 0) {
+            Divider()
+            Button {
+                if open { model.expanded.remove(key) } else { model.expanded.insert(key) }
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption).frame(width: 10)
+                        .foregroundStyle(.secondary)
+                    RoundedRectangle(cornerRadius: 3).fill(i < 12 ? Theme.color(i) : Color.secondary).frame(
+                        width: 10, height: 10)
+                    Text(group.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                    Text(group.source?.status ?? SizeFormat.count(group.locations, "source")).font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if group.source?.scanned == 0 {
+                        Text("Not indexed").foregroundStyle(.secondary)
+                    } else {
+                        Text(SizeFormat.count(Int(group.count))).frame(width: 88, alignment: .trailing)
+                        Text(bytes(group.bytes)).fontWeight(.medium).frame(width: 100, alignment: .trailing)
+                        Text(
+                            total == 0
+                                ? "—"
+                                : (Double(group.bytes) / Double(total)).formatted(
+                                    .percent.precision(.fractionLength(1)))
+                        )
+                        .foregroundStyle(.secondary).frame(width: 64, alignment: .trailing)
+                    }
+                }
+                .monospacedDigit().padding(.horizontal, 12).frame(height: 40)
+                .background(Color.accentColor.opacity(open ? 0.085 : 0)).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if open {
+                if group.parts.isEmpty, let s = group.source {
+                    Button("View source") { model.show(.footprint, source: s.id) }.padding(12)
+                }
+                ForEach(group.parts) { part in
+                    if let source = model.snapshot.sources.first(where: { $0.id == part.source }) {
+                        HStack(spacing: 12) {
+                            Image(systemName: source.symbol).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(
+                                    byDrive
+                                        ? part.project
+                                        : source.name + (source.place.isEmpty ? "" : " · " + source.place)
+                                )
+                                .fontWeight(.medium).lineLimit(1)
+                                Text(part.section.isEmpty ? "Files at root" : part.section).font(.caption)
+                                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            }
+                            Spacer()
+                            VStack(alignment: .leading, spacing: 1) {
+                                Label(source.status, systemImage: source.online ? "circle.fill" : "circle")
+                                    .foregroundStyle(source.tint)
+                                Text(dateText(source.scanned)).foregroundStyle(.secondary)
+                            }.font(.caption)
+                            Text(bytes(model.logical ? part.logical : part.disk)).monospacedDigit().frame(
+                                width: 94, alignment: .trailing)
+                            Button {
+                                model.query = LibraryQuery(page: .files, source: part.source, section: part.section)
+                            } label: {
+                                Image(systemName: "list.bullet")
+                            }.help("Browse these files")
+                            Button {
+                                model.sheet = .project(part)
+                            } label: {
+                                Image(systemName: "tag")
+                            }.help("Set project")
+                        }.padding(.leading, 34).padding(.trailing, 12).padding(.vertical, 7)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct LibraryFiles: View {
+    @ObservedObject var model: LibraryModel
+    private var evidence: Bool { model.query.page != .files }
+    private var protection: Bool { model.query.page == .protection }
+
+    var body: some View {
+        let r = model.report
+        if evidence {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 26) {
+                    if protection {
+                        stat("One labelled disk", bytes(r.exposed))
+                        stat("Multiple disks", bytes(r.protected))
+                        stat("Unverified or unlabelled", SizeFormat.count(Int(r.uncertain), "file"))
+                    } else {
+                        stat("Distinct verified data", bytes(r.unique))
+                        stat("Additional copies", bytes(r.extra))
+                        stat("Matching groups", SizeFormat.count(Int(r.multiple)))
+                    }
+                    Spacer()
+                }
+                Text(
+                    protection
+                        ? "These files have no confirmed second disk. Selecting a source includes all locations on its volume or physical disk ID. Checks reflect the last verification."
+                        : "Full SHA-256 matches across the catalogue. Additional copies may be backups. Hard links count once."
+                )
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }.card()
+        }
+        HStack {
+            Picker(
+                "Filter",
+                selection: Binding(
+                    get: { model.query.kind },
+                    set: { k in
+                        var q = model.query
+                        q.kind = k
+                        q.offset = 0
+                        model.query = q
+                    })
+            ) {
+                Text(evidence ? "All results" : "Files and folders").tag(0)
+                if !evidence {
+                    Text("Local files").tag(1)
+                    Text("Cloud only").tag(2)
+                    Text("Folders").tag(3)
+                    Text("Previously seen").tag(4)
+                }
+                if protection {
+                    Text("Unchecked content").tag(5)
+                    Text("One labelled disk").tag(6)
+                }
+            }.labelsHidden().fixedSize()
+            if !evidence {
+                Picker(
+                    "Sort",
+                    selection: Binding(
+                        get: { model.query.sort },
+                        set: { order in
+                            var query = model.query
+                            query.sort = order
+                            query.offset = 0
+                            model.query = query
+                        })
+                ) {
+                    Text("On disk").tag(0)
+                    Text("Logical size").tag(1)
+                    Text("Path").tag(2)
+                    Text("Modified").tag(3)
+                }.fixedSize()
+                Button {
+                    model.exportCSV()
+                } label: {
+                    Label("Export CSV", systemImage: "square.and.arrow.up")
+                }
+                .disabled(model.busy || model.reading || r.matches == 0)
+                .help("Export all matching rows across every page")
+            }
+            if let folder = model.query.folder {
+                Button {
+                    let parent = (folder as NSString).deletingLastPathComponent
+                    model.query = LibraryQuery(
+                        page: .files, source: model.query.source, folder: parent.isEmpty ? nil : parent)
+                } label: {
+                    Label(folder, systemImage: "arrow.up.circle")
+                }.lineLimit(1).truncationMode(.middle).help("Up one folder")
+            } else if let section = model.query.section {
+                Button {
+                    model.show(.files, source: model.query.source)
+                } label: {
+                    Label(section.isEmpty ? "Files at root" : section, systemImage: "xmark.circle")
+                }.lineLimit(1)
+            }
+            if !model.query.hash.isEmpty {
+                Button("Show all matches") { model.show(.duplicates) }
+            }
+            Spacer()
+            if model.reading {
+                ProgressView().controlSize(.small)
+            } else if !r.rows.isEmpty {
+                Text(
+                    "\(model.query.offset+1)–\(model.query.offset+r.rows.count)"
+                        + (evidence ? "" : " of \(r.matches.formatted())")
+                ).foregroundStyle(.secondary).lineLimit(1)
+                    .monospacedDigit()
+            }
+            Button {
+                model.query.offset -= LibraryQuery.limit
+            } label: {
+                Image(systemName: "chevron.left")
+            }
+            .disabled(model.query.offset == 0 || model.reading).help("Previous results")
+            Button {
+                model.query.offset += LibraryQuery.limit
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .disabled(!r.more || model.reading).help("Next results")
+        }
+        if r.rows.isEmpty && !model.reading {
+            VStack(spacing: 10) {
+                Image(systemName: model.query.page.symbol).font(.largeTitle).foregroundStyle(.secondary)
+                Text(emptyLabel).font(.headline)
+                if evidence { Text("Verify connected sources to update the report.").foregroundStyle(.secondary) }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(r.rows) { file in
+                        if let source = model.snapshot.sources.first(where: { $0.id == file.source }) {
+                            fileRow(file, source)
+                        }
+                    }
+                }
+            }.id(model.query.offset)
+        }
+    }
+    private var emptyLabel: String {
+        if !model.query.text.isEmpty || model.query.kind != 0 { return "No matches for this filter" }
+        if protection { return "No results in the current coverage" }
+        return evidence ? "No verified duplicate groups" : "No indexed files here"
+    }
+    private func stat(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.callout).foregroundStyle(.secondary)
+            Text(value).font(.title2.weight(.semibold)).monospacedDigit()
+        }
+    }
+    private func fileRow(_ file: LibraryFile, _ source: LibrarySource) -> some View {
+        let location = source.fullPath(file.path)
+        return VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 12) {
+                Image(systemName: file.placeholder ? "cloud" : file.folder ? "folder" : file.kind == 4 ? "link" : "doc")
+                    .foregroundStyle(file.folder || file.placeholder ? Color.accentColor : .secondary).frame(width: 20)
+                VStack(alignment: .leading, spacing: 3) {
+                    Button {
+                        model.sheet = .detail(file, source)
+                    } label: {
+                        Text(file.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                    }.buttonStyle(.link).help("Show exact file details")
+                    Text(location).foregroundStyle(.secondary).font(.caption).lineLimit(1).truncationMode(.middle)
+                }.frame(maxWidth: .infinity, alignment: .leading).help(location)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(source.name).lineLimit(1).truncationMode(.middle)
+                    Text(
+                        file.fresh
+                            ? source.status + (source.place.isEmpty ? "" : " · " + source.place) : "Previously seen"
+                    )
+                    .foregroundStyle(file.fresh ? source.tint : .orange).font(.caption).lineLimit(1)
+                }.frame(width: 142, alignment: .leading)
+                if evidence {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if file.hash.isEmpty {
+                            Text("Unverified")
+                        } else if protection {
+                            Text(file.devices == 0 ? "Unknown disk" : "1 labelled disk")
+                        } else {
+                            Button(SizeFormat.count(Int(file.copies), "copy", "copies")) {
+                                model.query = LibraryQuery(page: .duplicates, hash: file.hash)
+                            }.buttonStyle(.link)
+                        }
+                        Text(file.checked > 0 ? dateText(file.checked * 1000) : "No checksum").font(.caption)
+                            .foregroundStyle(.secondary)
+                    }.frame(width: 140, alignment: .leading)
+                } else {
+                    Text(
+                        file.modified > 0
+                            ? Date(timeIntervalSince1970: Double(file.modified)).formatted(
+                                date: .abbreviated, time: .omitted) : "—"
+                    )
+                    .font(.callout).foregroundStyle(.secondary).frame(width: 100, alignment: .trailing)
+                }
+                if file.folder {
+                    Button("Browse") {
+                        model.query = LibraryQuery(page: .files, source: source.id, folder: file.path)
+                    }.buttonStyle(.link).frame(width: 86, alignment: .trailing)
+                } else {
+                    Text(bytes(file.size)).monospacedDigit().frame(width: 86, alignment: .trailing)
+                        .help("Logical size · " + bytes(file.disk) + " allocated")
+                }
+                Menu {
+                    Button("Item details…") { model.sheet = .detail(file, source) }
+                    Button("Copy path") { model.copy(location) }
+                    Button("Reveal in Finder") { model.reveal(file, in: source) }.disabled(
+                        !source.online || !file.fresh)
+                    if !file.hash.isEmpty { Button("Copy SHA-256 (Base64)") { model.copy(file.hash) } }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }.fixedSize()
+            }.padding(.vertical, 9).padding(.horizontal, 5)
+        }
+    }
+}
+
+private struct LibraryTimeline: View {
+    @ObservedObject var model: LibraryModel
+    var body: some View {
+        let rows = model.snapshot.history.filter { model.query.source.isEmpty || model.query.source == $0.source }
+        let scale = max(1, rows.map(\.disk).max() ?? 0)
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(rows) { row in
+                    if let source = model.snapshot.sources.first(where: { $0.id == row.source }) {
+                        let earlier = rows.first { $0.source == row.source && $0.id < row.id && $0.gaps == 0 }
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(source.name).fontWeight(.medium).lineLimit(1)
+                                Text(dateText(row.scanned)).foregroundStyle(.secondary).font(.caption)
+                            }.frame(width: 186, alignment: .leading)
+                            GeometryReader { bounds in
+                                Capsule().fill(Color.accentColor).frame(
+                                    width: bounds.size.width * CGFloat(row.disk) / CGFloat(scale))
+                            }.frame(height: 8).background(Capsule().fill(Color.secondary.opacity(0.12)))
+                            Text(bytes(row.disk)).frame(width: 85, alignment: .trailing)
+                            Text(SizeFormat.count(Int(row.files), "file")).frame(width: 120, alignment: .trailing)
+                            Group {
+                                if row.gaps > 0 {
+                                    Text("Partial").foregroundStyle(.orange)
+                                } else if let earlier {
+                                    Text((row.disk > earlier.disk ? "+" : "") + bytes(row.disk - earlier.disk))
+                                } else {
+                                    Text("First scan")
+                                }
+                            }.frame(width: 90, alignment: .trailing).foregroundStyle(.secondary)
+                        }.monospacedDigit().padding(.vertical, 10)
+                        Divider()
+                    }
+                }
+            }
+        }.overlay { if rows.isEmpty { Text("Index a source to see its history.").foregroundStyle(.secondary) } }
+    }
+}
+
+private final class LibraryDraft: ObservableObject {
+    @Published var source = LibrarySource()
+    @Published var project = ""
+    @Published var mode = 0
+    @Published var folder = ""
+    @Published var remote = ""
+    @Published var validation = ""
+    @Published var expanded = false
+}
+
+private struct LibraryForm: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var scanner: AppModel
+    let item: LibraryModel.Form
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var draft = LibraryDraft()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 17) {
+            switch item {
+            case .source(let s, let adding):
+                Label(adding ? "Add to Library" : "Edit source", systemImage: s.symbol).font(.title2.weight(.semibold))
+                Text(s.path).lineLimit(3).truncationMode(.middle).foregroundStyle(.secondary).textSelection(.enabled)
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 11) {
+                    GridRow {
+                        Text("Name")
+                        TextField("Source name", text: $draft.source.name)
+                    }
+                    GridRow {
+                        Text("Project")
+                        TextField("Use top-level folder names", text: $draft.source.project)
+                    }
+                    GridRow {
+                        Text("Location")
+                        TextField("Shelf, case or computer", text: $draft.source.place)
+                    }
+                    if !s.isRemote {
+                        GridRow {
+                            Text("Physical disk ID")
+                            TextField("Optional, e.g. ARCHIVE-01", text: $draft.source.device)
+                        }
+                    }
+                }.textFieldStyle(.roundedBorder)
+                if !s.isRemote {
+                    Text(
+                        "Give every volume on the same physical disk the same ID. Protection counts only distinct labelled disks. Editing the ID applies to all sources on this volume."
+                    )
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                if adding {
+                    Text("Indexing saves paths, sizes and dates locally. No file contents are copied.").font(.callout)
+                }
+                HStack {
+                    cancel
+                    Spacer()
+                    let emptyName = draft.source.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if adding {
+                        Button("Register only") {
+                            dismiss()
+                            model.add([draft.source], scan: false)
+                        }.disabled(emptyName)
+                    }
+                    Button(adding ? "Add and Index" : "Save") {
+                        dismiss()
+                        if adding { model.add([draft.source], scan: true) } else { model.update(draft.source) }
+                    }.keyboardShortcut(.defaultAction).disabled(emptyName)
+                }
+            case .project(let part):
+                Text("Assign project").font(.title2.weight(.semibold))
+                Text(part.section.isEmpty ? "Files at root" : part.section).foregroundStyle(.secondary)
+                TextField("Project", text: $draft.project).textFieldStyle(.roundedBorder)
+                Text("Use the same name to group folders across sources. Clear it to restore automatic grouping.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    cancel
+                    Spacer()
+                    Button("Save") {
+                        dismiss()
+                        model.tag(part, title: draft.project.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }.keyboardShortcut(.defaultAction)
+                }
+            case .detail(let file, let source):
+                InventoryDetails(file: file, source: source, model: model)
+            case .cloud(let accounts):
+                CloudPicker(accounts: accounts, model: model, scanner: scanner, draft: draft)
+            case .verify(let sources):
+                Label("Verify file contents", systemImage: "checkmark.seal").font(.title2.weight(.semibold))
+                Text(
+                    "Read local files on \(SizeFormat.count(sources.count,"connected source")) and compare full SHA-256 checksums. This can take hours on large drives. Cloud-only entries and links are skipped."
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                Picker("Scope", selection: $draft.mode) {
+                    Text("Possible duplicates with matching sizes").tag(0)
+                    Text("All unchecked files").tag(1)
+                    Text("Recheck every file").tag(2)
+                }.pickerStyle(.radioGroup).labelsHidden()
+                Text("Use All unchecked files to resume. Changes since indexing require a rescan.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    cancel
+                    Spacer()
+                    Button("Verify") {
+                        dismiss()
+                        model.verify(sources, mode: draft.mode)
+                    }.keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(24).frame(width: 500)
+        .onAppear {
+            switch item {
+            case .source(let s, _): draft.source = s
+            case .project(let p): draft.project = p.project
+            case .cloud(let accounts): draft.remote = accounts.remotes.first?.name ?? ""
+            case .verify, .detail: break
+            }
+        }
+    }
+
+    private var cancel: some View { Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction) }
+}
+
+private struct InventoryDetails: View {
+    let file: LibraryFile
+    let source: LibrarySource
+    @ObservedObject var model: LibraryModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let path = source.fullPath(file.path)
+        Label(file.name, systemImage: file.folder ? "folder" : "doc.text").font(.title2.weight(.semibold)).lineLimit(3)
+        Text(path).font(.callout.monospaced()).textSelection(.enabled).lineLimit(5).truncationMode(.middle)
+        Divider()
+        Grid(alignment: .topLeading, horizontalSpacing: 18, verticalSpacing: 9) {
+            field("Source", source.name)
+            field("Kind", file.type)
+            field("Status", file.fresh ? source.status : "Previously seen")
+            if !file.folder {
+                field("Logical size", file.size.formatted() + " bytes")
+            }
+            field("On disk", file.disk.formatted() + " bytes")
+            if file.modified > 0 {
+                field(
+                    "Modified",
+                    Date(timeIntervalSince1970: Double(file.modified)).formatted(date: .long, time: .standard))
+            }
+            field("Indexed", dateText(source.scanned))
+            if !file.original.isEmpty { field("Item ID", file.original) }
+            if !file.hash.isEmpty {
+                field("SHA-256 · Base64", file.hash)
+                field("Verified", dateText(file.checked * 1000))
+            }
+        }
+        if file.folder {
+            Text("Folder sizes here describe the directory entry. Open Footprint for totals.").foregroundStyle(
+                .secondary
+            ).font(.caption)
+        }
+        HStack {
+            Button("Copy path") { model.copy(path) }
+            if file.folder {
+                Button("Browse") {
+                    dismiss()
+                    model.query = LibraryQuery(page: .files, source: source.id, folder: file.path)
+                }
+            }
+            Spacer()
+            Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+        }
+    }
+    private func field(_ title: String, _ value: String) -> some View {
+        GridRow {
+            Text(title).foregroundStyle(.secondary)
+            Text(value).textSelection(.enabled).lineLimit(3)
+        }
+    }
+}
+
+private struct CloudPicker: View {
+    let accounts: LibraryCloud.Accounts
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var scanner: AppModel
+    @ObservedObject var draft: LibraryDraft
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Label("Add a cloud account", systemImage: "cloud.fill").font(.title2.weight(.semibold))
+        Text(
+            "Sign in through your browser. DiskLens will map the drive, list its files and open Inventory. Repeat to add another account."
+        )
+        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        VStack(spacing: 9) {
+            service(
+                "OneDrive", detail: "Personal or work · no extra setup · read access", symbol: "cloud.fill",
+                color: .blue, provider: "onedrive")
+            VStack(alignment: .leading, spacing: 6) {
+                service(
+                    "Google Drive", detail: "My Drive · metadata only (custom client recommended)",
+                    symbol: "triangle", color: .green, provider: "drive")
+                HStack(spacing: 12) {
+                    Button("Use Google desktop client…") {
+                        dismiss()
+                        model.chooseGoogleClient()
+                    }.buttonStyle(.link)
+                    Link("Setup guide", destination: URL(string: "https://rclone.org/drive/#making-your-own-client-id")!)
+                    Text("rclone is retiring its shared Google ID.").foregroundStyle(.secondary)
+                }.font(.caption).padding(.horizontal, 6)
+            }
+        }
+        if LibraryCloud.connector == nil {
+            Text("This build does not include the cloud connector. Open the packaged app to sign in.").foregroundStyle(
+                .orange
+            ).fixedSize(horizontal: false, vertical: true)
+        }
+        Text(
+            "The built-in connector uses rclone for OAuth sign-in. You may see rclone on the consent screen. No files are downloaded."
+        ).foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
+        Divider()
+        DisclosureGroup("Synced folders and existing connections", isExpanded: $draft.expanded) {
+            VStack(alignment: .leading, spacing: 9) {
+                if !accounts.folders.isEmpty {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(accounts.folders, id: \.self) { url in
+                                Button(
+                                    url.lastPathComponent == "com~apple~CloudDocs"
+                                        ? "iCloud Drive" : url.lastPathComponent
+                                ) {
+                                    dismiss()
+                                    scanner.scan(path: url.path)
+                                }.buttonStyle(.link).disabled(scanner.isScanning)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(height: min(70, CGFloat(accounts.folders.count) * 24))
+                }
+                Button("Choose sync folder…") {
+                    dismiss()
+                    scanner.chooseFolder()
+                }
+                if !accounts.remotes.isEmpty {
+                    Picker("Existing remote", selection: $draft.remote) {
+                        ForEach(accounts.remotes) { r in Text(r.provider + " · " + r.name).tag(r.name) }
+                    }
+                    TextField("Optional folder within account", text: $draft.folder).textFieldStyle(.roundedBorder)
+                    if !draft.validation.isEmpty { Text(draft.validation).foregroundStyle(.red) }
+                    if let remote = accounts.remotes.first(where: { $0.name == draft.remote }) {
+                        Button("Index existing remote") {
+                            do {
+                                let s = try remote.source(folder: draft.folder)
+                                dismiss()
+                                model.add([s], scan: true)
+                            } catch { draft.validation = error.localizedDescription }
+                        }
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
+        }
+        HStack {
+            Spacer()
+            Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+        }
+    }
+    private func service(_ title: String, detail: String, symbol: String, color: Color, provider: String) -> some View {
+        Button {
+            dismiss()
+            model.login(provider)
+        } label: {
+            HStack(spacing: 13) {
+                Image(systemName: symbol).font(.title2.weight(.semibold)).foregroundStyle(color).frame(width: 32)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.headline)
+                    Text(detail).font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("Sign in").foregroundStyle(Color.accentColor)
+                Image(systemName: "arrow.up.right").foregroundStyle(.secondary)
+            }.padding(14).background(RoundedRectangle(cornerRadius: 11).fill(Color.primary.opacity(0.045)))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(LibraryCloud.connector == nil)
+    }
+}

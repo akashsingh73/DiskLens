@@ -7,6 +7,13 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		D12CABF06000000000000006 /* Library in Resources */ = {isa = PBXBuildFile; fileRef = D12CACF06000000000000006 /* Library */; };
+		D12CABF06000000000000005 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12CACF06000000000000005 /* LibraryView.swift */; };
+		D12CABF06000000000000004 /* LibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12CACF06000000000000004 /* LibraryModel.swift */; };
+		D12CABF06000000000000003 /* LibraryReports.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12CACF06000000000000003 /* LibraryReports.swift */; };
+		D12CABF06000000000000002 /* LibraryCloud.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12CACF06000000000000002 /* LibraryCloud.swift */; };
+		D12CABF06000000000000001 /* LibraryIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12CACF06000000000000001 /* LibraryIndex.swift */; };
+		D12CABF06000000000000000 /* LibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12CACF06000000000000000 /* LibraryStore.swift */; };
 		8C42622FBEADB60CD341F7ED /* AnalysisViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6FAF301F2935475D436E970 /* AnalysisViews.swift */; };
 		C42B122F4C5426FC64DC48E1 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD23BF1A6021A99C05661810 /* AppModel.swift */; };
 		B47F40942A9B8541B4A95F18 /* ChartsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7CF1505EC3DE82A8CB3DCF0 /* ChartsView.swift */; };
@@ -32,6 +39,13 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		D12CACF06000000000000006 /* Library */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Library; sourceTree = "<group>"; };
+		D12CACF06000000000000005 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
+		D12CACF06000000000000004 /* LibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModel.swift; sourceTree = "<group>"; };
+		D12CACF06000000000000003 /* LibraryReports.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryReports.swift; sourceTree = "<group>"; };
+		D12CACF06000000000000002 /* LibraryCloud.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryCloud.swift; sourceTree = "<group>"; };
+		D12CACF06000000000000001 /* LibraryIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryIndex.swift; sourceTree = "<group>"; };
+		D12CACF06000000000000000 /* LibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryStore.swift; sourceTree = "<group>"; };
 		F5BF48AA40CAD7891EB709FC /* DiskLens.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DiskLens.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F6FAF301F2935475D436E970 /* AnalysisViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnalysisViews.swift; sourceTree = "<group>"; };
 		AD23BF1A6021A99C05661810 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
@@ -72,6 +86,7 @@
 			isa = PBXGroup;
 			children = (
 				D8DBA3F9900DD17689CA0C4D /* DiskLens */,
+				D12CACF06000000000000006 /* Library */,
 				86024CAD1E83101D97359D73 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -88,6 +103,12 @@
 			isa = PBXGroup;
 			children = (
 				F6FAF301F2935475D436E970 /* AnalysisViews.swift */,
+				D12CACF06000000000000005 /* LibraryView.swift */,
+				D12CACF06000000000000004 /* LibraryModel.swift */,
+				D12CACF06000000000000003 /* LibraryReports.swift */,
+				D12CACF06000000000000002 /* LibraryCloud.swift */,
+				D12CACF06000000000000001 /* LibraryIndex.swift */,
+				D12CACF06000000000000000 /* LibraryStore.swift */,
 				AD23BF1A6021A99C05661810 /* AppModel.swift */,
 				A7CF1505EC3DE82A8CB3DCF0 /* ChartsView.swift */,
 				CB3E48D4B9BABC5FB05CF463 /* ContentView.swift */,
@@ -123,6 +144,7 @@
 				0F78FE532035D122ED352DBA /* Sources */,
 				DAF6AA633395B1B76148E35B /* Frameworks */,
 				943E4BBD9B51C81965501BA3 /* Resources */,
+				D12CADF06000000000000007 /* Cloud connector */,
 			);
 			buildRules = (
 			);
@@ -166,12 +188,26 @@
 		};
 /* End PBXProject section */
 
+/* Begin PBXShellScriptBuildPhase section */
+        D12CADF06000000000000007 /* Cloud connector */ = {
+            isa = PBXShellScriptBuildPhase;
+            alwaysOutOfDate = 1;
+            buildActionMask = 2147483647;
+            files = ();
+            name = "Cloud connector";
+            runOnlyForDeploymentPostprocessing = 0;
+            shellPath = /bin/bash;
+            shellScript = "bash \"$SRCROOT/Cloud/package-mac.sh\" \"$TARGET_BUILD_DIR/$WRAPPER_NAME\" \"$NATIVE_ARCH_ACTUAL\"";
+        };
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXResourcesBuildPhase section */
 		943E4BBD9B51C81965501BA3 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				C3F5071928AB4D6E8F0A1B2D /* AppIcon.icns in Resources */,
+				D12CABF06000000000000006 /* Library in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -183,6 +219,12 @@
 			buildActionMask = 2147483647;
 			files = (
 				8C42622FBEADB60CD341F7ED /* AnalysisViews.swift in Sources */,
+				D12CABF06000000000000005 /* LibraryView.swift in Sources */,
+				D12CABF06000000000000004 /* LibraryModel.swift in Sources */,
+				D12CABF06000000000000003 /* LibraryReports.swift in Sources */,
+				D12CABF06000000000000002 /* LibraryCloud.swift in Sources */,
+				D12CABF06000000000000001 /* LibraryIndex.swift in Sources */,
+				D12CABF06000000000000000 /* LibraryStore.swift in Sources */,
 				C42B122F4C5426FC64DC48E1 /* AppModel.swift in Sources */,
 				B47F40942A9B8541B4A95F18 /* ChartsView.swift in Sources */,
 				82FDB5029E6F8623BBAF7240 /* ContentView.swift in Sources */,

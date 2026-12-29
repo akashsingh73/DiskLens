@@ -233,7 +233,11 @@ enum ScanEngine {
                            acc: inout ScanAccumulator, links: HardLinkRegistry,
                            progress: ScanProgress, now: Int64, fetchCloud: Bool = false,
                            split: WorkQueue? = nil, readLater: ((CloudFolder) -> Void)? = nil) {
-        guard let cPath = strdup(path) else { return }
+        let sink = progress.library
+        // Pieces are handed to the main thread as they finish. Record coverage
+        // here, while each worker still owns its statistics and its subtree.
+        defer { sink?.noteGaps(acc.unreadable + acc.statErrors + acc.cloudFolders.count + (root.cloudOnly ? 1 : 0)) }
+        guard let cPath = strdup(path) else { acc.statErrors += 1; return }
         defer { free(cPath) }
         var arguments: [UnsafeMutablePointer<CChar>?] = [cPath, nil]
         guard let stream = fts_open(&arguments, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else {
@@ -254,6 +258,8 @@ enum ScanEngine {
         /// entries rather than at every folder, so the shared queue's lock stays out of the way.
         var handOff = false
 
+        var batch: [LibraryRecord] = []
+        defer { sink?.flush(&batch, progress: progress) }
         while let entry = fts_read(stream) {
             counter += 1
             if counter & 0x3F == 0, let split { handOff = split.wantsWork }
@@ -265,6 +271,34 @@ enum ScanEngine {
             let info = Int32(entry.pointee.fts_info)
             let level = Int(entry.pointee.fts_level)
 
+            if let sink, info != FTS_DP, info != FTS_DNR, info != FTS_NS, info != FTS_ERR, info != FTS_DC,
+               let st = entry.pointee.fts_statp {
+                if FileFacts.normalize(st.pointee.st_dev) != rootDevice {
+                    // FTS_XDEV leaves other mounts visible in the live tree.
+                    if info == FTS_D && level > 0 {
+                        fts_set(stream, entry, FTS_SKIP)
+                    } else {
+                        if info == FTS_D { fts_set(stream, entry, FTS_SKIP) }
+                        acc.statErrors += 1
+                        continue
+                    }
+                } else if let full = String(validatingCString: entry.pointee.fts_path) {
+                    if full == sink.excluded || full == sink.excludedDataPath {
+                        if info == FTS_D { fts_set(stream, entry, FTS_SKIP) }
+                        continue
+                    }
+                    if level > 0 || full == sink.root {
+                        if let record = LibraryRecord(full, root: sink.root, stat: st.pointee) {
+                            batch.append(record)
+                            if batch.count == 512 { sink.flush(&batch, progress: progress) }
+                        }
+                    } else if info != FTS_D { acc.statErrors += 1 }
+                } else {
+                    acc.statErrors += 1
+                    if info == FTS_D { fts_set(stream, entry, FTS_SKIP) }
+                    continue
+                }
+            }
             switch info {
             case FTS_D:
                 // A folder only in the cloud: don't open it (that would wait on the internet).
@@ -368,6 +402,7 @@ enum ScanEngine {
             }
         }
 
+        if !stack.isEmpty { acc.statErrors += 1 }
         // Only reached with folders still open after an unexpected error: close them out.
         while let node = stack.popLast() { node.finalize() }
     }

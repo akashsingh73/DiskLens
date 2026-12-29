@@ -11,6 +11,7 @@ struct SettingsView: View {
     @AppStorage(Prefs.treemapColoring) private var treemapColoring: TreemapColoring = .branch
     @AppStorage(Prefs.topFilesCount) private var topFilesCount: Int = 100
     @AppStorage(Prefs.cloudFolders) private var cloudFolders: CloudFolderMode = .read
+    @AppStorage(Prefs.startupView) private var startupView: StartupView = .automatic
 
     var body: some View {
         TabView {
@@ -101,6 +102,12 @@ struct SettingsView: View {
 
     private var scanning: some View {
         Form {
+            Picker("On launch", selection: $startupView) {
+                ForEach(StartupView.allCases) { option in Text(option.title).tag(option) }
+            }
+            Text(startupView.help)
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Stepper(value: $topFilesCount, in: 10...2_000, step: 10) {
                 Text("Largest files to list: \(topFilesCount)")
             }

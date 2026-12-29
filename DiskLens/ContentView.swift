@@ -50,23 +50,38 @@ struct ContentView: View {
     private var prefs = DisplayPrefs()
 
     var body: some View {
-        let settings = prefs.settings
         VStack(spacing: 0) {
-            CommandBar(model: model)
+            HStack(spacing: 0) {
+                WorkspaceSwitcher(model: model, library: model.library)
+                    .frame(width: 235)
+                Divider().frame(height: 22)
+                if model.workspace == .library {
+                    LibraryToolbar(model: model.library, scanner: model)
+                } else {
+                    CommandBar(model: model, library: model.library)
+                }
+            }
+            .frame(height: 52)
+            .background(.bar)
             Divider()
-            MainSplitView(
-                sidebar: sidebar(settings)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .modifier(ScanDropTarget(model: model))
-                    .environmentObject(model),
-                detail: detail(settings)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .modifier(ScanDropTarget(model: model))
-                    .environmentObject(model)
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if model.workspace == .library {
+                LibraryView(model: model.library, scanner: model)
+            } else {
+                scanner(prefs.settings)
+            }
         }
-        .navigationTitle(model.result?.displayName ?? "DiskLens")
+        .navigationTitle(model.workspace == .scanner ? model.result?.displayName ?? "DiskLens" : "DiskLens")
+        .onAppear { model.library.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: LibraryModel.didChange)) { note in
+            if let other = note.object as? LibraryModel, other !== model.library,
+               other.store.url == model.library.store.url { model.library.refresh() }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+            model.library.refresh()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
+            model.library.refresh()
+        }
         .modifier(ScanDropTarget(model: model))
         .alert(model.errorTitle, isPresented: $model.showingError) {
             Button("OK", role: .cancel) {}
@@ -79,6 +94,20 @@ struct ContentView: View {
             }
         }
         .background(WindowReader { model.attach(to: $0) })
+    }
+
+    private func scanner(_ settings: DisplaySettings) -> some View {
+        MainSplitView(
+            sidebar: sidebar(settings)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .modifier(ScanDropTarget(model: model))
+                .environmentObject(model),
+            detail: detail(settings)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .modifier(ScanDropTarget(model: model))
+                .environmentObject(model)
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: Sidebar
@@ -629,7 +658,7 @@ struct LiveScanStrip: View {
             let files = SizeFormat.count(snapshot.files, "file")
             if let fraction = status.fraction { return "About \(Int(fraction * 100)) % · \(files)" }
             return "\(files) read"
-        case .finishing: return "Finishing up…"
+        case .finishing: return "Saving inventory to Library…"
         }
     }
 
@@ -926,6 +955,8 @@ struct WelcomePanel: View {
                 }
             }
             .frame(maxWidth: 500)
+            Text("Each scan updates your searchable inventory in Library automatically.")
+                .font(.callout).foregroundStyle(.secondary)
         }
         .padding(30)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -939,7 +970,7 @@ struct WelcomePanel: View {
     }
 }
 
-private struct TargetCard: View {
+struct TargetCard: View {
     let title: String
     let subtitle: String
     let systemImage: String

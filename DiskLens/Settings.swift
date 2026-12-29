@@ -121,9 +121,31 @@ enum CloudFolderMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum StartupView: String, CaseIterable, Identifiable {
+    case automatic = "automatic"
+    case library = "library"
+    case scanner = "scanner"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .automatic: return "Automatic"
+        case .library: return "Library"
+        case .scanner: return "Scanner"
+        }
+    }
+    var help: String {
+        switch self {
+        case .automatic: return "Open Scanner when Library is empty, or Library once a source is saved."
+        case .library: return "Always open Library → Overview."
+        case .scanner: return "Always open Scanner."
+        }
+    }
+}
+
 // MARK: - Stored preferences
 
 enum Prefs {
+    static let startupView = "startupView"
     static let sizeMode = "sizeMode"
     static let unit = "unit"
     static let unitBase = "unitBase"
@@ -147,6 +169,10 @@ enum Prefs {
     static let defaultBarEnd = "#3478F6FF"
 
     static let cloudFolders = "cloudFolders"
+
+    static var startupViewValue: StartupView {
+        UserDefaults.standard.string(forKey: startupView).flatMap(StartupView.init(rawValue:)) ?? .automatic
+    }
 
     static var cloudFolderMode: CloudFolderMode {
         UserDefaults.standard.string(forKey: cloudFolders).flatMap(CloudFolderMode.init(rawValue:)) ?? .read

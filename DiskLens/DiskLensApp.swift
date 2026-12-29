@@ -34,6 +34,7 @@ struct ScanWindow: View {
             .environmentObject(model)
             // The menu commands act on the window in front (see `DiskLensCommands`).
             .focusedSceneObject(model)
+            .focusedSceneObject(model.library)
             .frame(minWidth: 1000, minHeight: 620)
     }
 }
@@ -60,11 +61,13 @@ enum AppInstances {
 /// window is in front (the Settings window, say).
 struct DiskLensCommands: Commands {
     @FocusedObject private var model: AppModel?
+    @FocusedObject private var library: LibraryModel?
     @Environment(\.openWindow) private var openWindow
     @AppStorage(Prefs.showHidden) private var showHidden = true
 
     var body: some Commands {
         let scanning = model?.isScanning ?? true
+        let inScanner = model?.workspace == .scanner
         CommandGroup(replacing: .newItem) {
             Button("New Window") { openWindow(id: ScanWindow.id) }
                 .keyboardShortcut("n")
@@ -80,44 +83,59 @@ struct DiskLensCommands: Commands {
             Button("Scan Startup Disk") { model?.scan(path: "/") }
                 .disabled(scanning)
             Divider()
-            Button("Rescan") { model?.rescan() }
+            Button(inScanner ? "Rescan" : "Refresh Library") {
+                if inScanner { model?.rescan() } else { library?.refresh() }
+            }
                 .keyboardShortcut("r")
-                .disabled(model?.result == nil || scanning)
-            Button("Stop Scan") { model?.cancel() }
+                .disabled(inScanner ? model?.result == nil || scanning : library == nil)
+            Button(inScanner ? "Stop Scan" : "Stop Library Task") {
+                if inScanner { model?.cancel() } else { library?.stop() }
+            }
                 .keyboardShortcut(".")
-                .disabled(!(model?.isScanning ?? false))
+                .disabled(inScanner ? model?.isScanning != true : library?.busy != true)
         }
         CommandGroup(replacing: .textEditing) {
-            Button("Find…") { model?.search.show() }
+            Button("Find…") { model?.find() }
                 .keyboardShortcut("f")
-                .disabled(model?.result == nil || (model?.isReadingTree ?? true))
+                .disabled(model == nil || (inScanner && (model?.result == nil || model?.isReadingTree == true)))
         }
         CommandGroup(before: .toolbar) {
+            Button("Show Library") { model?.workspace = .library }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+                .disabled(model == nil)
+            Button("Show Scanner") { model?.workspace = .scanner }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(model == nil)
+            Divider()
             // Finder's shortcut for the same thing.
             Toggle("Show Hidden Files", isOn: $showHidden)
                 .keyboardShortcut(".", modifiers: [.command, .shift])
+                .disabled(!inScanner)
             Divider()
             ForEach(DetailTab.allCases) { option in
-                Button(option.rawValue) { model?.tab = option }
+                Button(option.rawValue) {
+                    model?.workspace = .scanner
+                    model?.tab = option
+                }
                     .keyboardShortcut(KeyEquivalent(option.key))
-                    .disabled(model == nil)
+                    .disabled(model?.result == nil)
             }
             Divider()
         }
         CommandMenu("Go") {
             Button("Back") { model?.goBack() }
                 .keyboardShortcut("[")
-                .disabled(!(model?.canGoBack ?? false))
+                .disabled(!inScanner || model?.canGoBack != true)
             Button("Forward") { model?.goForward() }
                 .keyboardShortcut("]")
-                .disabled(!(model?.canGoForward ?? false))
+                .disabled(!inScanner || model?.canGoForward != true)
             Button("Enclosing Folder") { model?.goUp() }
                 .keyboardShortcut(.upArrow)
-                .disabled(!(model?.canGoUp ?? false))
+                .disabled(!inScanner || model?.canGoUp != true)
             Divider()
             Button("Top of Scan") { model?.goToTop() }
                 .keyboardShortcut(.upArrow, modifiers: [.command, .shift])
-                .disabled(model?.result == nil)
+                .disabled(!inScanner || model?.result == nil)
         }
     }
 }

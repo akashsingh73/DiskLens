@@ -1,10 +1,52 @@
 import SwiftUI
 
+/// Always in the same place, including during a scan or an inventory update.
+struct WorkspaceSwitcher: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var library: LibraryModel
+
+    var body: some View {
+        HStack(spacing: 2) {
+            option(.library, "Library", "books.vertical", busy: library.busy,
+                   help: library.busy ? library.activity : "Saved drives and cloud accounts (⇧⌘L)")
+            option(.scanner, "Scanner", "viewfinder", busy: model.isReadingTree,
+                   help: model.isScanning ? "Scanning \(model.scanningName)" : "Explore a live scan (⇧⌘S)")
+        }
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.06)))
+        .padding(.horizontal, 12)
+    }
+
+    private func option(_ value: AppModel.Workspace, _ title: String, _ symbol: String, busy: Bool,
+                        help: String) -> some View {
+        let selected = model.workspace == value
+        return Button {
+            model.workspace = value
+        } label: {
+            HStack(spacing: 6) {
+                if busy { ProgressView().controlSize(.small) }
+                else { Image(systemName: symbol) }
+                Text(title)
+            }
+            .font(.system(size: 13, weight: selected ? .semibold : .medium))
+            .frame(maxWidth: .infinity).frame(height: 28)
+            .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+            .background(RoundedRectangle(cornerRadius: 7)
+                .fill(selected ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+                .shadow(color: .black.opacity(selected ? 0.09 : 0), radius: 1, y: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help(help)
+        .accessibilityLabel(title).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
 /// The bar across the top of the window: scanning, Back / Forward / Up, and search.
 /// It is ordinary window content rather than a SwiftUI toolbar: toolbar items that change size
 /// can send SwiftUI and AppKit into an endless layout loop, which is what crashed version 1.0.
 struct CommandBar: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var library: LibraryModel
 
     var body: some View {
         HStack(spacing: 8) {
@@ -67,11 +109,31 @@ struct CommandBar: View {
 
             Spacer(minLength: 12)
 
+            if let root = model.result?.rootPath, !model.isScanning {
+                switch model.inventoryState {
+                case .failed(let reason):
+                    Button { model.rescan() } label: {
+                        Label("Retry Inventory", systemImage: "exclamationmark.triangle")
+                    }.help(reason + " Rescan to retry.")
+                case .saved(let query, _) where !library.refreshing && !library.loading
+                    && !library.snapshot.sources.contains(where: { $0.id == query.source }):
+                    Button("Rescan to Save") { model.rescan() }
+                        .help("This source was removed from Library. Rescan to save it again.")
+                case .saved(_, let partial):
+                    Button { model.showScanInLibrary() } label: {
+                        Label("View Inventory", systemImage: partial ? "exclamationmark.triangle" : "checkmark.circle.fill")
+                    }.fixedSize().help(partial ? "Saved with gaps. Review the available files in Library."
+                                            : "Saved automatically. Browse the files in this scan.")
+                case nil:
+                    if library.snapshot.inventory(for: root, device: model.result?.rootDevice) != nil {
+                        Button("Last Inventory") { model.showScanInLibrary(root) }
+                            .help("The scan stopped. Open the previous saved inventory.")
+                    }
+                }
+            }
             SearchButton(model: model, search: model.search)
         }
         .padding(.horizontal, 10)
-        .frame(height: 40)
-        .background(.bar)
     }
 
     private func iconButton(_ title: String, systemImage: String, help: String, enabled: Bool,

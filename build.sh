@@ -64,6 +64,9 @@ fi
 
 # The app icon (drawn by Tools/make-icon.swift).
 cp DiskLens/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+mkdir -p "$APP/Contents/Resources/Library"
+cp Library/*.sql "$APP/Contents/Resources/Library/"
+bash Cloud/package-mac.sh "$APP" "$ARCH"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -100,14 +103,14 @@ if [[ -n "$SIGN_HASH" ]]; then
   if codesign --force --sign "$SIGN_HASH" "$APP"; then
     STABLE_SIGNATURE=1
   else
-    echo "Couldn't sign with the “$SIGN_NAME” certificate; using an ad-hoc signature instead."
+    echo "Couldn't sign with the “${SIGN_NAME}” certificate; using an ad-hoc signature instead."
   fi
 fi
 if [[ $STABLE_SIGNATURE -eq 0 ]]; then
   codesign --force --sign - "$APP"
   echo "Built $APP (ad-hoc signature)"
 else
-  echo "Built $APP (signed with “$SIGN_NAME”)"
+  echo "Built $APP (signed with “${SIGN_NAME}”)"
 fi
 
 TARGET="$APP"
@@ -123,7 +126,7 @@ if [[ $INSTALL -eq 1 ]]; then
   TARGET="/Applications/$APP_NAME.app"
   echo "Installed $TARGET"
   if [[ $STABLE_SIGNATURE -eq 1 ]]; then
-    echo "Full Disk Access carries over from earlier builds signed with “$SIGN_NAME”."
+    echo "Full Disk Access carries over from earlier builds signed with “${SIGN_NAME}”."
   else
     echo "Full Disk Access: with an ad-hoc signature each build counts as a new app. If DiskLens says"
     echo "access is off, remove it from System Settings > Privacy & Security > Full Disk Access"
