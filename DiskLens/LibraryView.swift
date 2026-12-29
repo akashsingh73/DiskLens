@@ -66,9 +66,12 @@ struct LibraryToolbar: View {
             Menu {
                 Button("Set up labelled sources…") { model.choose() }
                 Button("Import saved inventory…") { model.importInventory() }
+                Divider()
+                Button("Catalogue maintenance…") { model.checkHealth() }
             } label: {
                 Label("More", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
-            }.fixedSize().help("Set up multiple sources or import an inventory").disabled(model.busy)
+            }.fixedSize().help("Set up multiple sources, import an inventory, or check catalogue health")
+                .disabled(model.busy)
             Button {
                 model.cloud()
             } label: {
@@ -304,7 +307,9 @@ struct LibraryView: View {
             }
             if let s = model.selection {
                 Picker("Report", selection: Binding(get: { model.query.page }, set: { model.show($0, source: s.id) })) {
-                    ForEach(LibraryPage.allCases.filter { $0 != .overview }) { Text($0.rawValue).tag($0) }
+                    ForEach(LibraryPage.allCases.filter { $0 != .overview && $0 != .compare }) {
+                        Text($0.rawValue).tag($0)
+                    }
                 }.pickerStyle(.segmented).labelsHidden()
             }
             if model.snapshot.sources.contains(where: {
@@ -318,6 +323,7 @@ struct LibraryView: View {
             }
             switch model.query.page {
             case .footprint: LibraryFootprint(model: model)
+            case .compare: LibraryCompare(model: model)
             case .history: LibraryTimeline(model: model)
             default: LibraryFiles(model: model)
             }
@@ -339,7 +345,7 @@ struct LibraryView: View {
             Button("Sign in again…") { model.login(provider) }.disabled(model.busy)
         }
         Button("Copy location") { model.copy(s.onlinePath ?? s.path) }
-        Button("Export inventory…") { model.saveInventory(s) }.disabled(model.busy || s.scanned == 0)
+        Button("Export inventory…") { model.sheet = .export(s) }.disabled(model.busy || s.scanned == 0)
         Divider()
         Button(s.managedProvider != nil ? "Sign out and remove index…" : "Remove from Library…", role: .destructive) {
             model.removing = s
@@ -799,6 +805,7 @@ private struct LibraryFiles: View {
                     Text("Logical size").tag(1)
                     Text("Path").tag(2)
                     Text("Modified").tag(3)
+                    Text("Verified").tag(4)
                 }.fixedSize()
                 Button {
                     model.exportCSV()
@@ -848,6 +855,68 @@ private struct LibraryFiles: View {
                 Image(systemName: "chevron.right")
             }
             .disabled(!r.more || model.reading).help("Next results")
+        }
+        if !evidence {
+            HStack(spacing: 10) {
+                Picker(
+                    "Min size",
+                    selection: Binding(
+                        get: { model.query.minSize },
+                        set: { value in
+                            var q = model.query
+                            q.minSize = value
+                            q.offset = 0
+                            model.query = q
+                        })
+                ) {
+                    Text("Any size").tag(Int64(0))
+                    Text("≥ 1 MB").tag(Int64(1_000_000))
+                    Text("≥ 100 MB").tag(Int64(100_000_000))
+                    Text("≥ 1 GB").tag(Int64(1_000_000_000))
+                    Text("≥ 10 GB").tag(Int64(10_000_000_000))
+                }.fixedSize()
+                Picker(
+                    "Age",
+                    selection: Binding(
+                        get: { model.query.minAgeDays },
+                        set: { value in
+                            var q = model.query
+                            q.minAgeDays = value
+                            q.offset = 0
+                            model.query = q
+                        })
+                ) {
+                    Text("Any age").tag(0)
+                    Text("Older than 30 days").tag(30)
+                    Text("Older than 1 year").tag(365)
+                    Text("Older than 2 years").tag(730)
+                    Text("Older than 5 years").tag(1825)
+                }.fixedSize()
+                TextField(
+                    "Extension (e.g. raw)",
+                    text: Binding(
+                        get: { model.query.ext },
+                        set: { value in
+                            var q = model.query
+                            q.ext = value
+                            q.offset = 0
+                            model.query = q
+                        })
+                )
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 148)
+                if model.query.minSize > 0 || model.query.minAgeDays > 0 || !model.query.ext.isEmpty {
+                    Button("Clear filters") {
+                        var q = model.query
+                        q.minSize = 0
+                        q.minAgeDays = 0
+                        q.ext = ""
+                        q.offset = 0
+                        model.query = q
+                    }.buttonStyle(.link)
+                }
+                Spacer()
+            }
         }
         if r.rows.isEmpty && !model.reading {
             VStack(spacing: 10) {
@@ -945,6 +1014,164 @@ private struct LibraryFiles: View {
     }
 }
 
+private struct LibraryCompare: View {
+    @ObservedObject var model: LibraryModel
+
+    private var sources: [LibrarySource] { model.snapshot.sources }
+
+    var body: some View {
+        let r = model.compareReport
+        HStack(spacing: 10) {
+            Picker(
+                "Left source",
+                selection: Binding(
+                    get: { model.query.source },
+                    set: { value in
+                        var q = model.query
+                        q.source = value
+                        q.offset = 0
+                        model.query = q
+                    })
+            ) {
+                Text("Select source A").tag("")
+                ForEach(sources) { s in Text(s.name).tag(s.id) }
+            }.frame(maxWidth: 240)
+            Button {
+                var q = model.query
+                let swap = q.source
+                q.source = q.compareSource
+                q.compareSource = swap
+                q.offset = 0
+                model.query = q
+            } label: {
+                Image(systemName: "arrow.left.arrow.right")
+            }.help("Swap left and right sources")
+                .disabled(model.query.source.isEmpty && model.query.compareSource.isEmpty)
+            Picker(
+                "Right source",
+                selection: Binding(
+                    get: { model.query.compareSource },
+                    set: { value in
+                        var q = model.query
+                        q.compareSource = value
+                        q.offset = 0
+                        model.query = q
+                    })
+            ) {
+                Text("Select source B").tag("")
+                ForEach(sources) { s in Text(s.name).tag(s.id) }
+            }.frame(maxWidth: 240)
+            Spacer()
+            Button {
+                model.exportCompareCSV()
+            } label: {
+                Label("Export Diff CSV", systemImage: "square.and.arrow.up")
+            }
+            .disabled(model.busy || model.reading || model.query.source.isEmpty || model.query.compareSource.isEmpty
+                      || model.query.source == model.query.compareSource)
+        }
+        if model.query.source.isEmpty || model.query.compareSource.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "arrow.left.arrow.right").font(.largeTitle).foregroundStyle(.secondary)
+                Text("Choose two sources to compare by relative path.").font(.headline)
+                Text("Works offline. Uses verified SHA-256 when both sides have hashes, or size and modified time.")
+                    .foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if model.query.source == model.query.compareSource {
+            Text("Choose two different sources to compare.")
+                .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            HStack(spacing: 24) {
+                stat("Only on left", "\(SizeFormat.count(Int(r.onlyLeftCount), "file")) · \(bytes(r.onlyLeftBytes))")
+                stat("Only on right", "\(SizeFormat.count(Int(r.onlyRightCount), "file")) · \(bytes(r.onlyRightBytes))")
+                stat("Different", "\(SizeFormat.count(Int(r.changedCount), "file")) · \(bytes(r.changedBytes))")
+                stat("Matching", "\(SizeFormat.count(Int(r.sameCount), "file")) · \(bytes(r.sameBytes))")
+                Spacer()
+            }.card()
+            HStack {
+                Picker(
+                    "Show",
+                    selection: Binding(
+                        get: { model.query.compareFilter },
+                        set: { value in
+                            var q = model.query
+                            q.compareFilter = value
+                            q.offset = 0
+                            model.query = q
+                        })
+                ) {
+                    Text("All differences").tag(0)
+                    Text("Only on left").tag(1)
+                    Text("Only on right").tag(2)
+                    Text("Different").tag(3)
+                    Text("Matching").tag(4)
+                }.labelsHidden().fixedSize()
+                Spacer()
+                if model.reading {
+                    ProgressView().controlSize(.small)
+                } else if !r.rows.isEmpty {
+                    Text("\(model.query.offset + 1)–\(model.query.offset + r.rows.count)")
+                        .foregroundStyle(.secondary).monospacedDigit()
+                }
+                Button {
+                    model.query.offset -= LibraryQuery.limit
+                } label: {
+                    Image(systemName: "chevron.left")
+                }.disabled(model.query.offset == 0 || model.reading)
+                Button {
+                    model.query.offset += LibraryQuery.limit
+                } label: {
+                    Image(systemName: "chevron.right")
+                }.disabled(!r.more || model.reading)
+            }
+            if r.rows.isEmpty && !model.reading {
+                Text("No files match this comparison filter.")
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(r.rows) { row in
+                            Divider()
+                            HStack(spacing: 12) {
+                                Text(row.status.label)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(color(row.status))
+                                    .frame(width: 96, alignment: .leading)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(row.path).lineLimit(1).truncationMode(.middle)
+                                    if row.verifiedMatch {
+                                        Text("Verified SHA-256 match").font(.caption).foregroundStyle(.green)
+                                    }
+                                }.frame(maxWidth: .infinity, alignment: .leading).help(row.path)
+                                Text(row.leftSize.map(bytes) ?? "—")
+                                    .monospacedDigit().frame(width: 92, alignment: .trailing)
+                                Text(row.rightSize.map(bytes) ?? "—")
+                                    .monospacedDigit().frame(width: 92, alignment: .trailing)
+                            }.padding(.vertical, 8).padding(.horizontal, 6)
+                        }
+                    }
+                }.id(model.query.offset)
+            }
+        }
+    }
+
+    private func color(_ status: LibraryCompareRow.Status) -> Color {
+        switch status {
+        case .onlyLeft: .orange
+        case .onlyRight: .blue
+        case .changed: .red
+        case .same: .green
+        }
+    }
+
+    private func stat(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.callout).foregroundStyle(.secondary)
+            Text(value).font(.headline).monospacedDigit()
+        }
+    }
+}
+
 private struct LibraryTimeline: View {
     @ObservedObject var model: LibraryModel
     var body: some View {
@@ -987,6 +1214,8 @@ private struct LibraryTimeline: View {
 private final class LibraryDraft: ObservableObject {
     @Published var source = LibrarySource()
     @Published var project = ""
+    @Published var passphrase = ""
+    @Published var confirm = ""
     @Published var mode = 0
     @Published var folder = ""
     @Published var remote = ""
@@ -1067,6 +1296,78 @@ private struct LibraryForm: View {
                 }
             case .detail(let file, let source):
                 InventoryDetails(file: file, source: source, model: model)
+            case .export(let s):
+                Label("Export inventory", systemImage: "square.and.arrow.up").font(.title2.weight(.semibold))
+                Text("Export “\(s.name)” as a portable .disklens snapshot. Leave the passphrase blank for a plain snapshot, or set one to encrypt it with AES-256-GCM.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                SecureField("Optional passphrase", text: $draft.passphrase).textFieldStyle(.roundedBorder)
+                if !draft.passphrase.isEmpty {
+                    SecureField("Confirm passphrase", text: $draft.confirm).textFieldStyle(.roundedBorder)
+                }
+                if !draft.passphrase.isEmpty && draft.passphrase != draft.confirm {
+                    Text("Passphrases do not match.").font(.caption).foregroundStyle(.red)
+                }
+                HStack {
+                    cancel
+                    Spacer()
+                    Button(draft.passphrase.isEmpty ? "Export…" : "Export Encrypted…") {
+                        let pass = draft.passphrase.isEmpty ? nil : draft.passphrase
+                        dismiss()
+                        model.saveInventory(s, passphrase: pass)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!draft.passphrase.isEmpty && draft.passphrase != draft.confirm)
+                }
+            case .unlock(let url):
+                Label("Encrypted inventory", systemImage: "lock.fill").font(.title2.weight(.semibold))
+                Text("Enter the passphrase for “\(url.lastPathComponent)” to decrypt and import it.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                SecureField("Passphrase", text: $draft.passphrase).textFieldStyle(.roundedBorder)
+                HStack {
+                    cancel
+                    Spacer()
+                    Button("Unlock & Import") {
+                        let pass = draft.passphrase
+                        dismiss()
+                        model.importInventory(url: url, passphrase: pass)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(draft.passphrase.isEmpty)
+                }
+            case .maintenance:
+                Label("Catalogue maintenance", systemImage: "wrench.and.screwdriver").font(.title2.weight(.semibold))
+                if let h = model.health {
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+                        GridRow {
+                            Text("Database size").foregroundStyle(.secondary)
+                            Text(bytes(h.dbBytes)).monospacedDigit()
+                        }
+                        GridRow {
+                            Text("WAL journal").foregroundStyle(.secondary)
+                            Text(bytes(h.walBytes)).monospacedDigit()
+                        }
+                        GridRow {
+                            Text("Integrity").foregroundStyle(.secondary)
+                            Text(h.details).foregroundStyle(h.ok ? Color.green : Color.red)
+                        }
+                    }
+                } else {
+                    Text("No catalogue statistics loaded.").foregroundStyle(.secondary)
+                }
+                Text("Compacting checkpoints the WAL and runs VACUUM to reclaim space after removing large sources.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Check Again") {
+                        dismiss()
+                        model.checkHealth()
+                    }.disabled(model.busy)
+                    Button("Compact (VACUUM)") {
+                        dismiss()
+                        model.compact()
+                    }.disabled(model.busy)
+                    Spacer()
+                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                }
             case .cloud(let accounts):
                 CloudPicker(accounts: accounts, model: model, scanner: scanner, draft: draft)
             case .verify(let sources):
@@ -1098,7 +1399,7 @@ private struct LibraryForm: View {
             case .source(let s, _): draft.source = s
             case .project(let p): draft.project = p.project
             case .cloud(let accounts): draft.remote = accounts.remotes.first?.name ?? ""
-            case .verify, .detail: break
+            case .verify, .detail, .export, .unlock, .maintenance: break
             }
         }
     }

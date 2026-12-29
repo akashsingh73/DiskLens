@@ -3,7 +3,11 @@ import SQLite3
 
 struct LibraryError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let needsPassphrase: Bool
+    init(_ message: String, needsPassphrase: Bool = false) {
+        self.message = message
+        self.needsPassphrase = needsPassphrase
+    }
     var errorDescription: String? { message }
 }
 
@@ -436,6 +440,48 @@ struct LibraryStore: Sendable {
             try db.write("DELETE FROM sources WHERE id=?", [s.id])
             try db.script("summarize")
         }
+    }
+}
+
+struct LibraryHealth: Sendable {
+    let dbBytes: Int64
+    let walBytes: Int64
+    let ok: Bool
+    let details: String
+    var totalBytes: Int64 { dbBytes + walBytes }
+}
+
+extension LibraryStore {
+    func checkHealth() throws -> LibraryHealth {
+        let fm = FileManager.default
+        func fileSize(_ path: String) -> Int64 {
+            ((try? fm.attributesOfItem(atPath: path)[.size]) as? NSNumber)?.int64Value ?? 0
+        }
+        let dbBytes = fileSize(url.path)
+        let walBytes = fileSize(url.path + "-wal")
+        guard fm.fileExists(atPath: url.path) else {
+            return LibraryHealth(dbBytes: 0, walBytes: 0, ok: true, details: "No catalogue file yet.")
+        }
+        let db = try connect()
+        let lines = try db.read("PRAGMA integrity_check(10)") { $0.text(0) }
+        let ok = lines.count == 1 && lines[0].lowercased() == "ok"
+        return LibraryHealth(
+            dbBytes: dbBytes, walBytes: walBytes, ok: ok,
+            details: ok ? "Integrity check passed." : lines.joined(separator: "\n"))
+    }
+
+    func compact() throws -> (before: Int64, after: Int64) {
+        let fm = FileManager.default
+        func total() -> Int64 {
+            let dbSize = ((try? fm.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
+            let walSize = ((try? fm.attributesOfItem(atPath: url.path + "-wal")[.size]) as? NSNumber)?.int64Value ?? 0
+            return dbSize + walSize
+        }
+        let before = total()
+        let db = try connect()
+        try db.exec("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
+        let after = total()
+        return (before, after)
     }
 }
 

@@ -7,6 +7,8 @@ final class LibraryModel: ObservableObject {
     let store: LibraryStore
     @Published var snapshot = LibrarySnapshot()
     @Published var report = LibraryReport()
+    @Published var compareReport = LibraryCompareReport()
+    @Published var health: LibraryHealth?
     @Published var query = LibraryQuery(page: .overview) {
         didSet { if oldValue != query { loadRows() } }
     }
@@ -36,6 +38,9 @@ final class LibraryModel: ObservableObject {
         case cloud(LibraryCloud.Accounts)
         case verify([LibrarySource])
         case detail(LibraryFile, LibrarySource)
+        case export(LibrarySource)
+        case unlock(URL)
+        case maintenance
         var id: String {
             switch self {
             case .source(let source, _): source.id
@@ -43,6 +48,9 @@ final class LibraryModel: ObservableObject {
             case .cloud: "cloud"
             case .verify: "verify"
             case .detail: "detail"
+            case .export(let source): "export-" + source.id
+            case .unlock(let url): "unlock-" + url.path
+            case .maintenance: "maintenance"
             }
         }
     }
@@ -94,6 +102,25 @@ final class LibraryModel: ObservableObject {
         searchTask?.cancel()
         reading = false
         report = LibraryReport()
+        compareReport = LibraryCompareReport()
+        if query.page == .compare {
+            let stop = ScanProgress()
+            let request = query
+            searchStop = stop
+            reading = true
+            searchTask = Task { [store] in
+                if !request.text.isEmpty { try? await Task.sleep(for: .milliseconds(200)) }
+                guard !Task.isCancelled else { return }
+                let result = await DiskThreads.value { Result { try store.compare(request, stop: stop) } }
+                guard !Task.isCancelled else { return }
+                reading = false
+                switch result {
+                case .success(let value): compareReport = value
+                case .failure(let problem): error = problem.localizedDescription
+                }
+            }
+            return
+        }
         guard [.files, .duplicates, .protection].contains(query.page) else { return }
         let stop = ScanProgress()
         let request = query
@@ -134,7 +161,8 @@ final class LibraryModel: ObservableObject {
         _ title: String,
         changesIndex: Bool = true,
         action: @escaping @Sendable (LibraryStore, ScanProgress) throws -> T,
-        done: @escaping (T) -> Void
+        done: @escaping (T) -> Void,
+        onError: ((Error) -> Bool)? = nil
     ) {
         guard !closed, !busy else { return }
         let flag = ScanProgress()
@@ -156,6 +184,7 @@ final class LibraryModel: ObservableObject {
             switch result {
             case .success(let value): done(value)
             case .failure(let problem):
+                if let onError, onError(problem) { return }
                 if problem is CancellationError {
                     message = "Stopped. Completed work is saved."
                 } else {
@@ -177,28 +206,73 @@ final class LibraryModel: ObservableObject {
         prepare(panel.urls.map(\.path))
     }
 
-    func saveInventory(_ s: LibrarySource) {
+    func saveInventory(_ s: LibrarySource, passphrase: String? = nil) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = s.name.replacingOccurrences(of: "/", with: "-") + ".disklens"
-        panel.message = "Choose a new filename. This inventory includes paths and checksums. Keep it private."
+        panel.message =
+            (passphrase?.isEmpty == false)
+            ? "Choose a new filename. This inventory will be AES-256-GCM encrypted with your passphrase."
+            : "Choose a new filename. This inventory includes paths and checksums. Keep it private."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         perform("Exporting inventory", changesIndex: false) { store, flag in
-            try store.export(s, to: url, progress: flag)
+            try store.export(s, to: url, passphrase: passphrase, progress: flag)
         } done: { [self] in
-            message = "Saved " + url.lastPathComponent
+            message =
+                (passphrase?.isEmpty == false)
+                ? "Saved encrypted \(url.lastPathComponent)"
+                : "Saved " + url.lastPathComponent
         }
     }
 
-    func importInventory() {
-        let panel = NSOpenPanel()
-        panel.message = "Choose a trusted .disklens inventory. Imported locations remain offline."
-        panel.prompt = "Import Inventory"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+    func importInventory(url providedURL: URL? = nil, passphrase: String? = nil) {
+        let url: URL
+        if let providedURL {
+            url = providedURL
+        } else {
+            let panel = NSOpenPanel()
+            panel.message = "Choose a trusted .disklens inventory. Imported locations remain offline."
+            panel.prompt = "Import Inventory"
+            guard panel.runModal() == .OK, let chosen = panel.url else { return }
+            url = chosen
+        }
         perform("Importing inventory") { store, flag in
-            try store.importIndex(url, progress: flag)
+            try store.importIndex(url, passphrase: passphrase, progress: flag)
         } done: { [self] in
             show(.footprint)
             message = "Imported an offline inventory."
+        }
+    }
+
+    func exportCompareCSV() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "DiskLens compare.csv"
+        panel.message = "Export the full comparison matching the current filter."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let request = query
+        perform("Writing comparison CSV", changesIndex: false) { store, flag in
+            try store.exportCompareCSV(request, to: url, progress: flag)
+        } done: { [self] count in
+            message = "Saved \(SizeFormat.count(count,"row")) to \(url.lastPathComponent)"
+        }
+    }
+
+    func checkHealth() {
+        perform("Checking catalogue integrity", changesIndex: false) { store, _ in
+            try store.checkHealth()
+        } done: { [self] result in
+            health = result
+            sheet = .maintenance
+        }
+    }
+
+    func compact() {
+        perform("Compacting catalogue", changesIndex: false) { store, _ in
+            let saved = try store.compact()
+            return (saved.before, saved.after, try store.checkHealth())
+        } done: { [self] before, after, result in
+            health = result
+            let delta = max(0, before - after)
+            message = "Compacted catalogue (\(SizeFormat.bytes(before)) → \(SizeFormat.bytes(after)), reclaimed \(SizeFormat.bytes(delta)))."
         }
     }
 
@@ -323,13 +397,21 @@ final class LibraryModel: ObservableObject {
     func verify(_ sources: [LibrarySource], mode: Int) {
         perform("Verifying file contents") { store, flag in
             var skipped = 0
+            var prefiltered = 0
             for source in sources {
                 if flag.isCancelled { throw CancellationError() }
-                skipped += try store.verify(source, candidatesOnly: mode == 0, recheck: mode == 2, progress: flag)
+                let stats = try store.verifySummary(
+                    source, candidatesOnly: mode == 0, recheck: mode == 2, progress: flag)
+                skipped += stats.skipped
+                prefiltered += stats.prefiltered
             }
-            return (skipped, flag.read().files)
-        } done: { [self] skipped, total in
-            message = "\(SizeFormat.count(total-skipped,"file")) verified. \(skipped) changed or unavailable."
+            return (skipped, prefiltered, flag.read().files)
+        } done: { [self] skipped, prefiltered, total in
+            let verified = max(0, total - skipped - prefiltered)
+            var parts = ["\(SizeFormat.count(verified,"file")) verified."]
+            if prefiltered > 0 { parts.append("\(prefiltered) skipped by sample check.") }
+            if skipped > 0 { parts.append("\(skipped) changed or unavailable.") }
+            message = parts.joined(separator: " ")
         }
     }
     func reveal(_ file: LibraryFile, in s: LibrarySource) {

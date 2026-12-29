@@ -1,5 +1,7 @@
+import CommonCrypto
 import CryptoKit
 import Foundation
+import Security
 import SQLite3
 
 struct LibraryRecord: Codable, Sendable {
@@ -285,8 +287,65 @@ extension LibraryStore {
         return Data(hasher.finalize()).base64EncodedString()
     }
 
+    private static let sampleChunk = 65_536
+    private static let sampleThreshold: Int64 = Int64(sampleChunk) * 3
+
+    // Fast head/middle/tail sample hash for large same-size candidate files.
+    // Returns nil for small files (<= 192 KB) or if the file changed/cannot be read.
+    private func sampleDigest(
+        _ record: LibraryRecord, root: String, device: dev_t,
+        progress: ScanProgress
+    ) throws -> String? {
+        guard record.size > Self.sampleThreshold else { return nil }
+        let full = root == "/" ? "/" + record.path : root + "/" + record.path
+        func matches(_ st: stat) -> Bool {
+            st.st_dev == device && st.st_mode & S_IFMT == S_IFREG && !FileFacts(st).isDataless
+                && String(st.st_ino) == record.original && st.st_size == record.size
+                && st.st_mtimespec.tv_sec == record.modified && LibraryRecord.stamp(st) == record.stamp
+        }
+        var st = stat()
+        guard lstat(full, &st) == 0, matches(st) else { return nil }
+        let fd = open(full, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        guard fstat(fd, &st) == 0, matches(st) else { return nil }
+        let chunk = Self.sampleChunk
+        let offsets: [off_t] = [
+            0,
+            off_t((record.size - Int64(chunk)) / 2),
+            off_t(record.size - Int64(chunk)),
+        ]
+        var hasher = SHA256()
+        var bigSize = record.size.bigEndian
+        withUnsafeBytes(of: &bigSize) { hasher.update(bufferPointer: $0) }
+        var buffer = [UInt8](repeating: 0, count: chunk)
+        for offset in offsets {
+            if progress.isCancelled { throw CancellationError() }
+            var readTotal = 0
+            while readTotal < chunk {
+                let n = buffer.withUnsafeMutableBytes {
+                    pread(fd, $0.baseAddress!.advanced(by: readTotal), chunk - readTotal, offset + off_t(readTotal))
+                }
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { return nil }
+                readTotal += n
+            }
+            buffer.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+        }
+        guard fstat(fd, &st) == 0, matches(st), lstat(full, &st) == 0, matches(st) else {
+            return nil
+        }
+        return Data(hasher.finalize()).base64EncodedString()
+    }
+
     @discardableResult
     func verify(_ s: LibrarySource, candidatesOnly: Bool, recheck: Bool = false, progress: ScanProgress) throws -> Int {
+        try verifySummary(s, candidatesOnly: candidatesOnly, recheck: recheck, progress: progress).skipped
+    }
+
+    func verifySummary(
+        _ s: LibrarySource, candidatesOnly: Bool, recheck: Bool = false, progress: ScanProgress
+    ) throws -> (skipped: Int, prefiltered: Int) {
         try CloudFiles.withoutFetching {
             guard let root = s.resolve(mounts: LibrarySource.mounts()) else {
                 throw LibraryError("Reconnect “\(s.name)” to verify its files.")
@@ -296,17 +355,36 @@ extension LibraryStore {
             let db = try connect()
             var cursor: Int64 = 0
             var skipped = 0
+            var prefiltered = 0
+            var sampleCache: [Int64: String] = [:]
+            var unmatchableSample = Set<Int64>()
             let filter =
                 candidatesOnly
                 ? """
                 AND EXISTS (SELECT 1 FROM entries x WHERE x.size=o.size AND x.kind=0 AND x.fresh=1 AND x.rowid<>o.eid)
                 """ : ""
+            let peerQuery = try LibrarySQL.Statement(
+                db,
+                """
+                SELECT rowid,path,original,size,modified,stamp,source,coalesce(hash,'') FROM entries
+                WHERE size=? AND kind=0 AND fresh=1 AND rowid<>?
+                """)
             let update = try LibrarySQL.Statement(
                 db,
                 """
                 UPDATE entries SET hash=?,checked=? WHERE rowid=? AND source=? AND path=? AND stamp=? AND fresh=1
                 AND EXISTS(SELECT 1 FROM sources WHERE id=? AND scanned=?)
                 """)
+            func cachedSample(_ row: Int64, _ rec: LibraryRecord) throws -> String? {
+                if let cached = sampleCache[row] { return cached }
+                if unmatchableSample.contains(row) { return nil }
+                guard let computed = try sampleDigest(rec, root: root, device: st.st_dev, progress: progress) else {
+                    unmatchableSample.insert(row)
+                    return nil
+                }
+                sampleCache[row] = computed
+                return computed
+            }
             while true {
                 let batch = try db.read(
                     """
@@ -338,11 +416,50 @@ extension LibraryStore {
                 }
                 do {
                     for (row, file) in batch {
+                        cursor = row
+                        if candidatesOnly && file.size > Self.sampleThreshold {
+                            var canPrefilter = true
+                            var peers: [(Int64, LibraryRecord)] = []
+                            try peerQuery.bind([file.size, row])
+                            while try peerQuery.next() {
+                                if peerQuery.text(6) != s.id || !peerQuery.text(7).isEmpty {
+                                    canPrefilter = false
+                                    break
+                                }
+                                peers.append((
+                                    peerQuery.number(0),
+                                    LibraryRecord(
+                                        path: peerQuery.text(1), original: peerQuery.text(2), kind: 0,
+                                        size: peerQuery.number(3), disk: 0, modified: peerQuery.number(4),
+                                        stamp: peerQuery.text(5), multi: 0)
+                                ))
+                            }
+                            if canPrefilter && !peers.isEmpty {
+                                if let ownSample = try cachedSample(row, file) {
+                                    var matched = false
+                                    for (peerRow, peerRec) in peers {
+                                        if let peerSample = try cachedSample(peerRow, peerRec) {
+                                            if peerSample == ownSample {
+                                                matched = true
+                                                break
+                                            }
+                                        } else {
+                                            matched = true
+                                            break
+                                        }
+                                    }
+                                    if !matched {
+                                        prefiltered += 1
+                                        progress.add(files: 1, folders: 0, bytes: 0, currentPath: file.path)
+                                        continue
+                                    }
+                                }
+                            }
+                        }
                         let hash = try digest(file, root: root, device: st.st_dev, progress: progress)
                         if hash == nil { skipped += 1 }
                         updates.append((row, file, hash))
                         progress.add(files: 1, folders: 0, bytes: 0, currentPath: file.path)
-                        cursor = row
                         if file.size > 32_000_000 { try commit() }
                     }
                 } catch {
@@ -351,7 +468,7 @@ extension LibraryStore {
                 }
                 try commit()
             }
-            return skipped
+            return (skipped, prefiltered)
         }
     }
 }
@@ -365,8 +482,45 @@ private struct ArchiveHeader: Codable {
     let labels: [String: String]?
 }
 
+// Optional encrypted envelope wraps the exact v1 plaintext archive with PBKDF2-HMAC-SHA256 + AES-256-GCM.
+private let encryptedMagic = Data("DISKLENS-ENC-1\n".utf8)
+private let pbkdf2Iterations: UInt32 = 200_000
+
+private struct EncryptedHeader: Codable {
+    let salt: String
+    let nonce: String
+    let iterations: UInt32
+}
+
+private func randomBytes(_ count: Int) throws -> Data {
+    var data = Data(count: count)
+    let status = data.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, count, $0.baseAddress!) }
+    guard status == errSecSuccess else { throw LibraryError("Couldn’t generate encryption randomness.") }
+    return data
+}
+
+private func deriveArchiveKey(passphrase: String, salt: Data, iterations: UInt32) throws -> SymmetricKey {
+    let password = Data(passphrase.utf8)
+    var derived = Data(count: 32)
+    let status = derived.withUnsafeMutableBytes { outBuf in
+        password.withUnsafeBytes { pwdBuf in
+            salt.withUnsafeBytes { saltBuf in
+                CCKeyDerivationPBKDF(
+                    CCPBKDFAlgorithm(kCCPBKDF2),
+                    pwdBuf.bindMemory(to: Int8.self).baseAddress, password.count,
+                    saltBuf.bindMemory(to: UInt8.self).baseAddress, salt.count,
+                    CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                    iterations,
+                    outBuf.bindMemory(to: UInt8.self).baseAddress, 32)
+            }
+        }
+    }
+    guard status == kCCSuccess else { throw LibraryError("Couldn’t derive encryption key.") }
+    return SymmetricKey(data: derived)
+}
+
 extension LibraryStore {
-    func export(_ s: LibrarySource, to file: URL, progress: ScanProgress) throws {
+    func export(_ s: LibrarySource, to file: URL, passphrase: String? = nil, progress: ScanProgress) throws {
         let db = try connect()
         try db.exec("BEGIN")
         guard let saved = try sources(db).first(where: { $0.id == s.id }), saved.scanned > 0 else {
@@ -377,11 +531,11 @@ extension LibraryStore {
             format: 1, id: saved.id, name: saved.name, place: saved.place, project: saved.project,
             volume: saved.volume, base: saved.base, identity: saved.identity, path: saved.path, scanned: saved.scanned,
             capacity: saved.capacity, gaps: saved.gaps, labels: Dictionary(uniqueKeysWithValues: labels))
-        let url = file.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).partial")
-        let fd = open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+        let plainTemp = file.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).partial")
+        let fd = open(plainTemp.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw LibraryError("Couldn’t create the export.") }
         let stream = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? FileManager.default.removeItem(at: url) }
+        defer { try? FileManager.default.removeItem(at: plainTemp) }
         var hash = SHA256()
         var count = 0
         var buffer = Data()
@@ -419,13 +573,85 @@ extension LibraryStore {
         try stream.write(contentsOf: buffer)
         try stream.synchronize()
         try stream.close()
-        try FileManager.default.moveItem(at: url, to: file)
+        if let passphrase, !passphrase.isEmpty {
+            let plainData = try Data(contentsOf: plainTemp)
+            let salt = try randomBytes(32)
+            let nonceBytes = try randomBytes(12)
+            let nonce = try AES.GCM.Nonce(data: nonceBytes)
+            let key = try deriveArchiveKey(passphrase: passphrase, salt: salt, iterations: pbkdf2Iterations)
+            let meta = EncryptedHeader(
+                salt: salt.base64EncodedString(), nonce: nonceBytes.base64EncodedString(), iterations: pbkdf2Iterations)
+            var headerLine = try JSONEncoder().encode(meta)
+            headerLine.append(10)
+            let aad = encryptedMagic + headerLine
+            let sealed = try AES.GCM.seal(plainData, using: key, nonce: nonce, authenticating: aad)
+            let encTemp = file.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).enc.partial")
+            let efd = open(encTemp.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+            guard efd >= 0 else { throw LibraryError("Couldn’t create the encrypted export.") }
+            let encStream = FileHandle(fileDescriptor: efd, closeOnDealloc: true)
+            defer { try? FileManager.default.removeItem(at: encTemp) }
+            try encStream.write(contentsOf: aad)
+            try encStream.write(contentsOf: sealed.ciphertext)
+            try encStream.write(contentsOf: sealed.tag)
+            try encStream.synchronize()
+            try encStream.close()
+            try FileManager.default.moveItem(at: encTemp, to: file)
+        } else {
+            try FileManager.default.moveItem(at: plainTemp, to: file)
+        }
     }
 
-    func importIndex(_ file: URL, progress: ScanProgress) throws {
+    func importIndex(_ file: URL, passphrase: String? = nil, progress: ScanProgress) throws {
+        var sourceURL = file
+        var decryptedTemp: URL?
+        defer { if let decryptedTemp { try? FileManager.default.removeItem(at: decryptedTemp) } }
+        let peekHandle = try FileHandle(forReadingFrom: file)
+        let prefix = try peekHandle.read(upToCount: encryptedMagic.count) ?? Data()
+        try? peekHandle.close()
+        if prefix == encryptedMagic {
+            guard let passphrase, !passphrase.isEmpty else {
+                throw LibraryError("This inventory is encrypted. Enter its passphrase to import.", needsPassphrase: true)
+            }
+            let raw = try Data(contentsOf: file)
+            let afterMagic = raw.dropFirst(encryptedMagic.count)
+            guard let newline = afterMagic.firstIndex(of: 10) else {
+                throw LibraryError("This encrypted inventory is damaged.", needsPassphrase: true)
+            }
+            let headerLine = Data(afterMagic[...newline])
+            guard let meta = try? JSONDecoder().decode(EncryptedHeader.self, from: headerLine),
+                let salt = Data(base64Encoded: meta.salt), salt.count == 32,
+                let nonceData = Data(base64Encoded: meta.nonce), nonceData.count == 12,
+                (10_000...2_000_000).contains(meta.iterations)
+            else {
+                throw LibraryError("This encrypted inventory header is invalid.")
+            }
+            let payload = raw[(newline + 1)...]
+            guard payload.count >= 16 else {
+                throw LibraryError("This encrypted inventory is incomplete.")
+            }
+            let key = try deriveArchiveKey(passphrase: passphrase, salt: salt, iterations: meta.iterations)
+            let nonce = try AES.GCM.Nonce(data: nonceData)
+            let ciphertext = payload.prefix(payload.count - 16)
+            let tag = payload.suffix(16)
+            let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
+            let plainData: Data
+            do {
+                plainData = try AES.GCM.open(box, using: key, authenticating: encryptedMagic + headerLine)
+            } catch {
+                throw LibraryError("Incorrect passphrase or damaged encrypted inventory.", needsPassphrase: true)
+            }
+            let temp = FileManager.default.temporaryDirectory.appendingPathComponent(".\(UUID().uuidString).disklens")
+            let tfd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+            guard tfd >= 0 else { throw LibraryError("Couldn’t stage the decrypted inventory.") }
+            decryptedTemp = temp
+            let tStream = FileHandle(fileDescriptor: tfd, closeOnDealloc: true)
+            try tStream.write(contentsOf: plainData)
+            try tStream.close()
+            sourceURL = temp
+        }
         let db = try connect()
         let sink = try LibrarySink(db, root: "")
-        let input = try FileHandle(forReadingFrom: file)
+        let input = try FileHandle(forReadingFrom: sourceURL)
         defer { try? input.close() }
         let decoder = JSONDecoder()
         var pending = Data()

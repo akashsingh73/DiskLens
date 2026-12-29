@@ -7,6 +7,7 @@ enum LibraryPage: String, CaseIterable, Identifiable, Sendable {
     case footprint = "Footprint"
     case duplicates = "Duplicates"
     case protection = "Protection"
+    case compare = "Compare"
     case history = "History"
     var id: String { rawValue }
     var symbol: String {
@@ -16,6 +17,7 @@ enum LibraryPage: String, CaseIterable, Identifiable, Sendable {
         case .files: "doc.text.magnifyingglass"
         case .duplicates: "square.on.square"
         case .protection: "shield"
+        case .compare: "arrow.left.arrow.right"
         case .history: "clock.arrow.circlepath"
         }
     }
@@ -44,9 +46,46 @@ extension LibrarySnapshot {
 
 struct LibraryQuery: Equatable, Sendable {
     var page: LibraryPage = .footprint
-    var source = "", text = "", section: String?, folder: String?, hash = ""
-    var kind = 0, offset = 0, sort = 0
+    var source = "", compareSource = "", text = "", ext = "", section: String?, folder: String?, hash = ""
+    var kind = 0, compareFilter = 0, offset = 0, sort = 0, minAgeDays = 0
+    var minSize: Int64 = 0
     static let limit = 150
+}
+
+struct LibraryCompareRow: Identifiable, Sendable {
+    enum Status: Int, Sendable {
+        case onlyLeft = 0
+        case onlyRight = 1
+        case changed = 2
+        case same = 3
+        var label: String {
+            switch self {
+            case .onlyLeft: "Only on left"
+            case .onlyRight: "Only on right"
+            case .changed: "Different"
+            case .same: "Matching"
+            }
+        }
+    }
+    let path: String
+    let status: Status
+    let leftSize: Int64?
+    let rightSize: Int64?
+    let leftModified: Int64?
+    let rightModified: Int64?
+    let leftHash: String
+    let rightHash: String
+    let verifiedMatch: Bool
+    var id: String { path }
+}
+
+struct LibraryCompareReport: Sendable {
+    var rows: [LibraryCompareRow] = []
+    var more = false
+    var onlyLeftCount: Int64 = 0, onlyLeftBytes: Int64 = 0
+    var onlyRightCount: Int64 = 0, onlyRightBytes: Int64 = 0
+    var changedCount: Int64 = 0, changedBytes: Int64 = 0
+    var sameCount: Int64 = 0, sameBytes: Int64 = 0
 }
 
 struct LibraryFile: Identifiable, Sendable {
@@ -196,6 +235,22 @@ extension LibraryStore {
         if q.kind == 4 { whereParts.append("e.fresh=0") }
         if q.kind == 5 { whereParts.append("e.hash IS NULL") }
         if q.kind == 6 { whereParts.append("c.devices=1") }
+        if q.minSize > 0 {
+            whereParts.append("e.kind IN (0,2) AND e.size>=?")
+            values.append(q.minSize)
+        }
+        if q.minAgeDays > 0 {
+            let cutoff = Int64(Date().timeIntervalSince1970) - Int64(q.minAgeDays) * 86_400
+            whereParts.append("e.kind IN (0,2) AND e.modified>0 AND e.modified<=?")
+            values.append(cutoff)
+        }
+        let cleanExt = q.ext.trimmingCharacters(in: CharacterSet(charactersIn: " .\t\n")).lowercased()
+        if !cleanExt.isEmpty {
+            whereParts.append("e.kind IN (0,2) AND lower(substr(e.path, -?))=?")
+            let suffix = "." + cleanExt
+            values.append(suffix.count)
+            values.append(suffix)
+        }
         if protection { whereParts.append("e.kind IN(0,2) AND e.size>0 AND coalesce(c.devices,0)<2") }
         if q.page == .duplicates { whereParts.append("c.copies>1") }
 
@@ -206,8 +261,217 @@ extension LibraryStore {
         case 1: return "e.size DESC,e.rowid"
         case 2: return "e.path COLLATE NOCASE,e.rowid"
         case 3: return "e.modified DESC,e.rowid"
+        case 4: return "coalesce(e.checked,0) DESC,e.rowid"
         default: return "e.disk DESC,e.rowid"
         }
+    }
+
+    // Read-only Drive A vs Drive B comparison by relative path (works offline).
+    // Prefers verified SHA-256 when both sides have hashes; falls back to size + mtime.
+    func compare(_ q: LibraryQuery, stop: ScanProgress = ScanProgress()) throws -> LibraryCompareReport {
+        guard !q.source.isEmpty, !q.compareSource.isEmpty, q.source != q.compareSource else {
+            return LibraryCompareReport()
+        }
+        let db = try connect()
+        db.interruptWhenCancelled(stop)
+        defer { withExtendedLifetime(stop) { db.clearInterrupt() } }
+        try db.exec("BEGIN")
+        var textFilter = ""
+        var filterArgs: [Any] = []
+        for word in q.text.split(whereSeparator: \.isWhitespace).prefix(12) {
+            textFilter += " AND instr(lower(c.path),lower(?))>0"
+            filterArgs.append(String(word))
+        }
+        let baseCTE = """
+            WITH lhs AS (
+              SELECT path,size,modified,coalesce(hash,'') AS hash FROM entries
+              WHERE source=? AND fresh=1 AND kind IN (0,2) AND path<>''
+            ),
+            rhs AS (
+              SELECT path,size,modified,coalesce(hash,'') AS hash FROM entries
+              WHERE source=? AND fresh=1 AND kind IN (0,2) AND path<>''
+            ),
+            joined AS (
+              SELECT l.path AS path,
+                     l.size AS lsize, l.modified AS lmod, l.hash AS lhash,
+                     r.size AS rsize, r.modified AS rmod, r.hash AS rhash,
+                     CASE
+                       WHEN r.path IS NULL THEN 0
+                       WHEN l.hash<>'' AND r.hash<>'' THEN CASE WHEN l.hash=r.hash THEN 3 ELSE 2 END
+                       WHEN l.size=r.size AND l.modified=r.modified THEN 3
+                       ELSE 2
+                     END AS status,
+                     CASE WHEN l.hash<>'' AND r.hash<>'' AND l.hash=r.hash THEN 1 ELSE 0 END AS verified
+              FROM lhs l LEFT JOIN rhs r ON r.path=l.path
+              UNION ALL
+              SELECT r.path AS path,
+                     NULL AS lsize, NULL AS lmod, '' AS lhash,
+                     r.size AS rsize, r.modified AS rmod, r.hash AS rhash,
+                     1 AS status, 0 AS verified
+              FROM rhs r LEFT JOIN lhs l ON l.path=r.path
+              WHERE l.path IS NULL
+            )
+            """
+        var out = LibraryCompareReport()
+        let baseArgs: [Any] = [q.source, q.compareSource]
+        let summarySQL = """
+            \(baseCTE)
+            SELECT c.status, count(*), coalesce(sum(coalesce(c.lsize, c.rsize, 0)), 0)
+            FROM joined c WHERE 1=1 \(textFilter)
+            GROUP BY c.status
+            """
+        let buckets = try db.read(summarySQL, baseArgs + filterArgs) {
+            ($0.number(0), $0.number(1), $0.number(2))
+        }
+        for (status, count, totalBytes) in buckets {
+            switch status {
+            case 0:
+                out.onlyLeftCount = count
+                out.onlyLeftBytes = totalBytes
+            case 1:
+                out.onlyRightCount = count
+                out.onlyRightBytes = totalBytes
+            case 2:
+                out.changedCount = count
+                out.changedBytes = totalBytes
+            case 3:
+                out.sameCount = count
+                out.sameBytes = totalBytes
+            default: break
+            }
+        }
+        var statusFilter = ""
+        switch q.compareFilter {
+        case 1: statusFilter = " AND c.status=0"
+        case 2: statusFilter = " AND c.status=1"
+        case 3: statusFilter = " AND c.status=2"
+        case 4: statusFilter = " AND c.status=3"
+        default: statusFilter = " AND c.status<>3"
+        }
+        let rowsSQL = """
+            \(baseCTE)
+            SELECT c.path,c.status,c.lsize,c.rsize,c.lmod,c.rmod,c.lhash,c.rhash,c.verified
+            FROM joined c WHERE 1=1 \(textFilter) \(statusFilter)
+            ORDER BY c.status ASC, max(coalesce(c.lsize,0),coalesce(c.rsize,0)) DESC, c.path
+            LIMIT ? OFFSET ?
+            """
+        let rows = try db.read(rowsSQL, baseArgs + filterArgs + [LibraryQuery.limit + 1, q.offset]) { r in
+            LibraryCompareRow(
+                path: r.text(0),
+                status: LibraryCompareRow.Status(rawValue: Int(r.number(1))) ?? .changed,
+                leftSize: sqlite3_column_type(r.ptr, 2) == SQLITE_NULL ? nil : r.number(2),
+                rightSize: sqlite3_column_type(r.ptr, 3) == SQLITE_NULL ? nil : r.number(3),
+                leftModified: sqlite3_column_type(r.ptr, 4) == SQLITE_NULL ? nil : r.number(4),
+                rightModified: sqlite3_column_type(r.ptr, 5) == SQLITE_NULL ? nil : r.number(5),
+                leftHash: r.text(6),
+                rightHash: r.text(7),
+                verifiedMatch: r.number(8) > 0)
+        }
+        out.rows = rows
+        if out.rows.count > LibraryQuery.limit {
+            out.more = true
+            out.rows.removeLast()
+        }
+        return out
+    }
+
+    func exportCompareCSV(_ q: LibraryQuery, to url: URL, progress: ScanProgress) throws -> Int {
+        guard !q.source.isEmpty, !q.compareSource.isEmpty, q.source != q.compareSource else {
+            throw LibraryError("Select two different sources to compare.")
+        }
+        let db = try connect()
+        db.interruptWhenCancelled(progress)
+        defer { withExtendedLifetime(progress) { db.clearInterrupt() } }
+        try db.exec("BEGIN")
+        let allSources = try sources(db)
+        let leftName = allSources.first(where: { $0.id == q.source })?.name ?? q.source
+        let rightName = allSources.first(where: { $0.id == q.compareSource })?.name ?? q.compareSource
+        var filterSQL = ""
+        var filterArgs: [Any] = [q.source, q.compareSource]
+        for word in q.text.split(whereSeparator: \.isWhitespace).prefix(12) {
+            filterSQL += " AND instr(lower(c.path),lower(?))>0"
+            filterArgs.append(String(word))
+        }
+        switch q.compareFilter {
+        case 1: filterSQL += " AND c.status=0"
+        case 2: filterSQL += " AND c.status=1"
+        case 3: filterSQL += " AND c.status=2"
+        case 4: filterSQL += " AND c.status=3"
+        default: filterSQL += " AND c.status<>3"
+        }
+        let cursor = try LibrarySQL.Statement(
+            db,
+            """
+            WITH lhs AS (
+              SELECT path,size,modified,coalesce(hash,'') AS hash FROM entries
+              WHERE source=? AND fresh=1 AND kind IN (0,2) AND path<>''
+            ),
+            rhs AS (
+              SELECT path,size,modified,coalesce(hash,'') AS hash FROM entries
+              WHERE source=? AND fresh=1 AND kind IN (0,2) AND path<>''
+            ),
+            joined AS (
+              SELECT l.path AS path,
+                     l.size AS lsize, l.modified AS lmod, l.hash AS lhash,
+                     r.size AS rsize, r.modified AS rmod, r.hash AS rhash,
+                     CASE
+                       WHEN r.path IS NULL THEN 0
+                       WHEN l.hash<>'' AND r.hash<>'' THEN CASE WHEN l.hash=r.hash THEN 3 ELSE 2 END
+                       WHEN l.size=r.size AND l.modified=r.modified THEN 3
+                       ELSE 2
+                     END AS status
+              FROM lhs l LEFT JOIN rhs r ON r.path=l.path
+              UNION ALL
+              SELECT r.path AS path,
+                     NULL AS lsize, NULL AS lmod, '' AS lhash,
+                     r.size AS rsize, r.modified AS rmod, r.hash AS rhash,
+                     1 AS status
+              FROM rhs r LEFT JOIN lhs l ON l.path=r.path
+              WHERE l.path IS NULL
+            )
+            SELECT c.status,c.path,c.lsize,c.lmod,c.lhash,c.rsize,c.rmod,c.rhash
+            FROM joined c WHERE 1=1 \(filterSQL)
+            ORDER BY c.status ASC, c.path
+            """)
+        try cursor.bind(filterArgs)
+        let temp = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).compare.partial")
+        let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw LibraryError("Couldn’t create the comparison CSV.") }
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var buffer = Data(
+            "Status,Relative path,Left source,Left bytes,Left modified UTC,Left SHA-256,Right source,Right bytes,Right modified UTC,Right SHA-256\r\n"
+                .utf8)
+        let date = ISO8601DateFormatter()
+        func ts(_ seconds: Int64?) -> String {
+            guard let seconds, seconds > 0 else { return "" }
+            return date.string(from: Date(timeIntervalSince1970: Double(seconds)))
+        }
+        var count = 0
+        while try cursor.next() {
+            if progress.isCancelled { throw CancellationError() }
+            let statusLabel = (LibraryCompareRow.Status(rawValue: Int(cursor.number(0))) ?? .changed).label
+            let lsize = sqlite3_column_type(cursor.ptr, 2) == SQLITE_NULL ? "" : cursor.text(2)
+            let lmod = sqlite3_column_type(cursor.ptr, 3) == SQLITE_NULL ? nil : cursor.number(3)
+            let rsize = sqlite3_column_type(cursor.ptr, 5) == SQLITE_NULL ? "" : cursor.text(5)
+            let rmod = sqlite3_column_type(cursor.ptr, 6) == SQLITE_NULL ? nil : cursor.number(6)
+            let fields = [
+                statusLabel, cursor.text(1),
+                leftName, lsize, ts(lmod), cursor.text(4),
+                rightName, rsize, ts(rmod), cursor.text(7),
+            ]
+            buffer.append(Data((fields.map(Self.csvField).joined(separator: ",") + "\r\n").utf8))
+            if buffer.count >= 262_144 {
+                try file.write(contentsOf: buffer)
+                buffer.removeAll(keepingCapacity: true)
+            }
+            count += 1
+        }
+        if progress.isCancelled { throw CancellationError() }
+        try file.write(contentsOf: buffer)
+        try file.close()
+        try FileManager.default.moveItem(at: temp, to: url)
+        return count
     }
 
     // One read transaction and one streaming cursor across the entire filter.
