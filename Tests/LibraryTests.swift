@@ -435,6 +435,85 @@ extension DiskLensTests {
             c.equal(try migrated.scalar("SELECT owner FROM entries WHERE path='tie2'"), 0, "higher rowid yields tie")
             c.equal(try migrated.scalar("SELECT count(*) FROM owners"), 2, "owners view reflects materialized column")
 
+            c.section("Partial-hash Verify pre-filter skips non-matching large same-size candidates")
+            let preDir = base.appendingPathComponent("Prefilter")
+            try fm.createDirectory(at: preDir, withIntermediateDirectories: true)
+            let chunk = 262_144
+            let dataA = Data(repeating: 0x11, count: chunk)
+            var dataB = Data(repeating: 0x11, count: chunk)
+            dataB[chunk / 2] = 0x99 // differ only in the middle sample window
+            let dataACopy = dataA
+            try dataA.write(to: preDir.appendingPathComponent("bigA"))
+            try dataB.write(to: preDir.appendingPathComponent("bigB"))
+            var preSrc = try LibrarySource.inspect(preDir.path)
+            try store.register(preSrc)
+            try store.index(preSrc, progress: ScanProgress())
+            preSrc = try store.snapshot().sources.first(where: { $0.id == preSrc.id }).unwrap()
+            let preStats = try store.verifySummary(preSrc, candidatesOnly: true, progress: ScanProgress())
+            c.equal(preStats.prefiltered, 2, "two same-size files differing in middle skipped before full hash")
+            c.equal(preStats.skipped, 0, "prefiltered files are not reported as unavailable")
+            c.equal(try store.report(.init(page: .duplicates, source: preSrc.id)).rows.count, 0, "no false duplicates")
+            // Now make a true duplicate pair and verify they pass the pre-filter and full-hash.
+            try dataACopy.write(to: preDir.appendingPathComponent("bigACopy"))
+            try store.index(preSrc, progress: ScanProgress())
+            preSrc = try store.snapshot().sources.first(where: { $0.id == preSrc.id }).unwrap()
+            let matchStats = try store.verifySummary(preSrc, candidatesOnly: true, progress: ScanProgress())
+            c.equal(matchStats.prefiltered, 1, "only bigB skipped; bigA and bigACopy match sample")
+            c.equal(try store.report(.init(page: .duplicates, source: preSrc.id)).rows.count, 2, "true duplicate pair verified")
+
+            c.section("Compare Drive A vs Drive B, rich Inventory filters, encrypted export, and DB maintenance")
+            let cmpA = base.appendingPathComponent("CmpA")
+            let cmpB = base.appendingPathComponent("CmpB")
+            try fm.createDirectory(at: cmpA, withIntermediateDirectories: true)
+            try fm.createDirectory(at: cmpB, withIntermediateDirectories: true)
+            try Data("hello".utf8).write(to: cmpA.appendingPathComponent("same.txt"))
+            try Data("hello".utf8).write(to: cmpB.appendingPathComponent("same.txt"))
+            try Data("only-a".utf8).write(to: cmpA.appendingPathComponent("left.raw"))
+            try Data("only-b".utf8).write(to: cmpB.appendingPathComponent("right.raw"))
+            try Data("v1".utf8).write(to: cmpA.appendingPathComponent("diff.bin"))
+            try Data("v22".utf8).write(to: cmpB.appendingPathComponent("diff.bin"))
+            var srcA = try LibrarySource.inspect(cmpA.path)
+            var srcB = try LibrarySource.inspect(cmpB.path)
+            try store.register(srcA)
+            try store.register(srcB)
+            try store.index(srcA, progress: ScanProgress())
+            try store.index(srcB, progress: ScanProgress())
+            srcA = try store.snapshot().sources.first(where: { $0.id == srcA.id }).unwrap()
+            srcB = try store.snapshot().sources.first(where: { $0.id == srcB.id }).unwrap()
+            let cmp = try store.compare(.init(page: .compare, source: srcA.id, compareSource: srcB.id))
+            c.equal(cmp.onlyLeftCount, 1, "one file only on left")
+            c.equal(cmp.onlyRightCount, 1, "one file only on right")
+            c.equal(cmp.changedCount, 1, "one changed file")
+            c.equal(cmp.sameCount, 1, "one matching file")
+            c.equal(cmp.rows.count, 3, "default compare filter shows all differences")
+            let cmpCSV = base.appendingPathComponent("compare.csv")
+            c.equal(try store.exportCompareCSV(.init(page: .compare, source: srcA.id, compareSource: srcB.id), to: cmpCSV, progress: ScanProgress()), 3, "compare CSV exports differences")
+            let filteredExt = try store.report(.init(page: .files, source: srcA.id, ext: "RAW"))
+            c.equal(filteredExt.rows.map(\.name), ["left.raw"], "case-insensitive extension filter")
+            let filteredSize = try store.report(.init(page: .files, source: srcA.id, minSize: 6))
+            c.equal(filteredSize.rows.map(\.name), ["left.raw"], "minSize filter")
+            let encArchive = base.appendingPathComponent("secret.disklens")
+            try store.export(srcA, to: encArchive, passphrase: "correct horse battery staple", progress: ScanProgress())
+            let encDest = LibraryStore(url: base.appendingPathComponent("enc-dest/catalogue.sqlite"))
+            do {
+                try encDest.importIndex(encArchive, progress: ScanProgress())
+                c.fail("encrypted archive imported without passphrase")
+            } catch let err as LibraryError {
+                c.expect(err.needsPassphrase, "missing passphrase requests unlock")
+            }
+            do {
+                try encDest.importIndex(encArchive, passphrase: "wrong", progress: ScanProgress())
+                c.fail("encrypted archive imported with wrong passphrase")
+            } catch let err as LibraryError {
+                c.expect(err.needsPassphrase, "wrong passphrase rejected")
+            }
+            try encDest.importIndex(encArchive, passphrase: "correct horse battery staple", progress: ScanProgress())
+            c.equal(try encDest.snapshot().sources.count, 1, "encrypted archive decrypted and imported")
+            let health = try store.checkHealth()
+            c.expect(health.ok && health.dbBytes > 0, "catalogue integrity check passes")
+            let compacted = try store.compact()
+            c.expect(compacted.after > 0, "catalogue compaction succeeds")
+
         } catch { c.fail("Library: \(error.localizedDescription) \(error)") }
     }
 }
