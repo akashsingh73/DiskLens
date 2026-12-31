@@ -8,13 +8,80 @@ extension Prefs {
     static let syncFolder = "peerSyncFolder"
     static let syncAutoExport = "peerSyncAutoExport"
     static let syncListenPort = "peerSyncListenPort"
+    static let syncExportStamps = "peerSyncExportStamps"
     static let peerServerEnabled = "peerServerEnabled"
+    static let savedSmartFilters = "librarySavedSmartFilters"
 
     static var syncEnabledValue: Bool { UserDefaults.standard.bool(forKey: syncEnabled) }
     static var syncFolderValue: String { UserDefaults.standard.string(forKey: syncFolder) ?? "" }
     static var syncAutoExportValue: Bool {
         if UserDefaults.standard.object(forKey: syncAutoExport) == nil { return true }
         return UserDefaults.standard.bool(forKey: syncAutoExport)
+    }
+
+    static func syncExportStamp(folder: String, sourceID: String) -> Int64 {
+        let key = folder + "|" + sourceID
+        let dict = UserDefaults.standard.dictionary(forKey: syncExportStamps) as? [String: Int64] ?? [:]
+        return dict[key] ?? 0
+    }
+
+    static func setSyncExportStamp(_ scanned: Int64, folder: String, sourceID: String) {
+        let key = folder + "|" + sourceID
+        var dict = UserDefaults.standard.dictionary(forKey: syncExportStamps) as? [String: Int64] ?? [:]
+        dict[key] = scanned
+        UserDefaults.standard.set(dict, forKey: syncExportStamps)
+    }
+}
+
+// MARK: - Keychain storage for Watch Folder encrypted snapshot passphrase
+
+enum WatchSyncKeychain {
+    private static let service = "com.disklens.watchsync"
+    private static let account = "default-passphrase"
+
+    static func load() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data
+        else { return nil }
+        let value = String(data: data, encoding: .utf8)
+        return (value?.isEmpty == false) ? value : nil
+    }
+
+    @discardableResult
+    static func save(_ passphrase: String) -> Bool {
+        let clean = passphrase
+        guard !clean.isEmpty, let data = clean.data(using: .utf8) else {
+            return delete()
+        }
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(baseQuery as CFDictionary)
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    }
+
+    @discardableResult
+    static func delete() -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 }
 
@@ -70,6 +137,7 @@ enum LibraryWatchSync {
         let localIDs = Set(snapshot.sources.filter { $0.origin.isEmpty }.map(\.id))
 
         if exportLocal {
+            let encrypted = !(passphrase ?? "").isEmpty
             for source in snapshot.sources where source.origin.isEmpty && source.scanned > 0 {
                 if progress.isCancelled { throw CancellationError() }
                 let dest = folder.appendingPathComponent("\(source.id).disklens")
@@ -78,7 +146,16 @@ enum LibraryWatchSync {
                     report.skipped += 1
                     continue
                 }
+                if encrypted && existing.encrypted
+                    && Prefs.syncExportStamp(folder: folder.path, sourceID: source.id) >= source.scanned
+                {
+                    report.skipped += 1
+                    continue
+                }
                 try store.export(source, to: dest, passphrase: passphrase, progress: progress)
+                if encrypted {
+                    Prefs.setSyncExportStamp(source.scanned, folder: folder.path, sourceID: source.id)
+                }
                 report.exported += 1
             }
         }
@@ -89,6 +166,8 @@ enum LibraryWatchSync {
         for file in files where file.pathExtension.lowercased() == "disklens" {
             if progress.isCancelled { throw CancellationError() }
             if file.lastPathComponent.hasPrefix(".") { continue }
+            let vals = try? file.resourceValues(forKeys: [.isRegularFileKey])
+            if vals?.isRegularFile != true { continue }
             let peek = peekHeader(of: file)
             if peek.encrypted && (passphrase == nil || passphrase?.isEmpty == true) {
                 report.encryptedSkipped += 1
@@ -218,6 +297,22 @@ struct RemoteTopFile: Decodable, Sendable {
     let modified: Int64
 }
 
+struct RemoteScanFolderUpdate: Decodable, Sendable {
+    let path: String
+    let name: String
+    let size: Int64
+    let allocated: Int64
+    let files: Int
+    let folders: Int
+    let own_size: Int64
+    let own_allocated: Int64
+    let own_files: Int
+    let newest: Int64
+    let own_newest: Int64
+    let hidden: Bool?
+    let unreadable: Bool?
+}
+
 struct RemoteScanReport: Decodable, Sendable {
     let share_id: String
     let share_name: String
@@ -299,6 +394,11 @@ enum PeerHelper {
         return url
     }
 
+    private final class SendableBox<T>: @unchecked Sendable {
+        var value: T
+        init(_ value: T) { self.value = value }
+    }
+
     private static func run(
         _ args: [String],
         dataDir: String? = nil,
@@ -333,6 +433,14 @@ enum PeerHelper {
             try? errPipe.fileHandleForReading.close()
             if process.isRunning { process.terminate() }
         }
+        // Drain stderr concurrently so a verbose helper can never deadlock on a full pipe.
+        let errBox = SendableBox(Data())
+        let errGroup = DispatchGroup()
+        errGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errBox.value = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errGroup.leave()
+        }
         var data = Data()
         while true {
             let chunk = outPipe.fileHandleForReading.availableData
@@ -341,9 +449,10 @@ enum PeerHelper {
             data.append(chunk)
         }
         process.waitUntilExit()
+        errGroup.wait()
         if progress?.isCancelled == true { throw CancellationError() }
         guard process.terminationStatus == 0 else {
-            let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let errText = String(decoding: errBox.value, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             throw LibraryError(errText.isEmpty ? "Peer helper exited with status \(process.terminationStatus)." : errText)
         }
@@ -407,12 +516,14 @@ enum PeerHelper {
     }
 
     static func pullSnapshots(
-        peer: String, into folder: URL, dataDir: String? = nil, helper: URL? = executable
+        peer: String, into folder: URL, includeLive: Bool = false, dataDir: String? = nil, helper: URL? = executable
     ) throws -> [URL] {
-        struct Response: Decodable { let files: [String] }
-        let data = try run(["pull", peer, folder.path], dataDir: dataDir, helper: helper)
+        struct Response: Decodable { let files: [String]? }
+        var args = ["pull", peer, folder.path]
+        if includeLive { args.append("--include-live") }
+        let data = try run(args, dataDir: dataDir, helper: helper)
         let resp = try JSONDecoder().decode(Response.self, from: data)
-        return resp.files.map { URL(fileURLWithPath: $0) }
+        return (resp.files ?? []).map { URL(fileURLWithPath: $0) }
     }
 
     private struct StreamEvent: Decodable {
@@ -421,7 +532,9 @@ enum PeerHelper {
         let folders: Int?
         let bytes: Int64?
         let path: String?
+        let folder: RemoteScanFolderUpdate?
         let result: RemoteScanReport?
+        let error: String?
     }
 
     static func streamScan(
@@ -430,7 +543,8 @@ enum PeerHelper {
         top: Int = 100,
         progress: ScanProgress,
         dataDir: String? = nil,
-        helper: URL? = executable
+        helper: URL? = executable,
+        onFolder: ((RemoteScanFolderUpdate) -> Void)? = nil
     ) throws -> RemoteScanReport {
         guard let helper else {
             throw LibraryError("This build is missing the DiskLens peer helper (disklens-peer).")
@@ -459,9 +573,17 @@ enum PeerHelper {
         let decoder = JSONDecoder()
         var pending = Data()
         var finalReport: RemoteScanReport?
+        var streamError: String?
         var prevFiles = 0
         var prevFolders = 0
         var prevBytes: Int64 = 0
+        let errBox = SendableBox(Data())
+        let errGroup = DispatchGroup()
+        errGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errBox.value = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errGroup.leave()
+        }
         func consumeLine(_ raw: Data) throws {
             guard !raw.isEmpty else { return }
             let ev = try decoder.decode(StreamEvent.self, from: raw)
@@ -477,6 +599,10 @@ enum PeerHelper {
                 prevFiles = f
                 prevFolders = d
                 prevBytes = b
+            } else if ev.type == "folder", let folder = ev.folder {
+                onFolder?(folder)
+            } else if ev.type == "error", let message = ev.error {
+                streamError = message
             } else if ev.type == "result", let result = ev.result {
                 finalReport = result
             }
@@ -493,9 +619,11 @@ enum PeerHelper {
         }
         if !pending.isEmpty { try consumeLine(pending) }
         process.waitUntilExit()
+        errGroup.wait()
         if progress.isCancelled { throw CancellationError() }
+        if let streamError { throw LibraryError(streamError) }
         guard process.terminationStatus == 0, let finalReport else {
-            let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let errText = String(decoding: errBox.value, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             throw LibraryError(errText.isEmpty ? "Remote scan did not finish." : errText)
         }
@@ -521,13 +649,29 @@ final class PeerServerController: ObservableObject {
         if !snapshotDir.isEmpty { args += ["--snapshot-dir", snapshotDir] }
         if let dataDir, !dataDir.isEmpty { args = ["--data-dir", dataDir] + args }
         proc.arguments = args
+        let errPipe = Pipe()
         proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
+        proc.standardError = errPipe
         proc.standardInput = FileHandle.nullDevice
-        proc.terminationHandler = { [weak self] _ in
+        let stderrState = PeerStderrBox()
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            stderrState.append(String(decoding: chunk, as: UTF8.self))
+        }
+        proc.terminationHandler = { [weak self] finished in
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            let tail = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let combined = stderrState.finish(tail: tail)
             Task { @MainActor in
                 self?.running = false
                 self?.process = nil
+                if finished.terminationStatus != 0 && finished.terminationStatus != 15 && !combined.isEmpty {
+                    self?.lastError = combined
+                }
             }
         }
         do {
@@ -548,5 +692,95 @@ final class PeerServerController: ObservableObject {
 
     deinit {
         process?.terminate()
+    }
+}
+
+// MARK: - Saved Smart Filters / Virtual Collections
+
+struct SmartFilterPreset: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let page: LibraryPage
+    let kind: Int
+    let minSize: Int64
+    let minAgeDays: Int
+    let ext: String
+    let sort: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, page, kind, minSize, minAgeDays, ext, sort
+    }
+
+    init(id: String, name: String, page: LibraryPage, kind: Int, minSize: Int64, minAgeDays: Int, ext: String, sort: Int) {
+        self.id = id
+        self.name = name
+        self.page = page
+        self.kind = kind
+        self.minSize = minSize
+        self.minAgeDays = minAgeDays
+        self.ext = ext
+        self.sort = sort
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        let rawPage = try c.decode(String.self, forKey: .page)
+        page = LibraryPage(rawValue: rawPage) ?? .files
+        kind = try c.decode(Int.self, forKey: .kind)
+        minSize = try c.decode(Int64.self, forKey: .minSize)
+        minAgeDays = try c.decode(Int.self, forKey: .minAgeDays)
+        ext = try c.decode(String.self, forKey: .ext)
+        sort = try c.decode(Int.self, forKey: .sort)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(page.rawValue, forKey: .page)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(minSize, forKey: .minSize)
+        try c.encode(minAgeDays, forKey: .minAgeDays)
+        try c.encode(ext, forKey: .ext)
+        try c.encode(sort, forKey: .sort)
+    }
+
+    static let builtIns: [SmartFilterPreset] = [
+        SmartFilterPreset(id: "builtin-large", name: "> 1 GB", page: .files, kind: 1, minSize: 1_000_000_000, minAgeDays: 0, ext: "", sort: 0),
+        SmartFilterPreset(id: "builtin-old-big", name: "> 100 MB · 2 yr+", page: .files, kind: 1, minSize: 100_000_000, minAgeDays: 730, ext: "", sort: 0),
+        SmartFilterPreset(id: "builtin-cloud", name: "Cloud only", page: .files, kind: 2, minSize: 0, minAgeDays: 0, ext: "", sort: 0),
+        SmartFilterPreset(id: "builtin-unverified", name: "Unchecked", page: .protection, kind: 5, minSize: 0, minAgeDays: 0, ext: "", sort: 0),
+    ]
+
+    static func loadAll() -> [SmartFilterPreset] {
+        guard let data = UserDefaults.standard.data(forKey: Prefs.savedSmartFilters),
+              let saved = try? JSONDecoder().decode([SmartFilterPreset].self, from: data)
+        else { return [] }
+        return saved
+    }
+
+    static func saveAll(_ presets: [SmartFilterPreset]) {
+        if let data = try? JSONEncoder().encode(presets) {
+            UserDefaults.standard.set(data, forKey: Prefs.savedSmartFilters)
+        }
+    }
+}
+
+private final class PeerStderrBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var text = ""
+
+    func append(_ chunk: String) {
+        lock.lock()
+        if text.count < 4096 { text.append(chunk) }
+        lock.unlock()
+    }
+
+    func finish(tail: String) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return (text + tail).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

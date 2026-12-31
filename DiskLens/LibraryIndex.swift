@@ -205,6 +205,20 @@ extension LibraryStore {
             if source.isRemote {
                 let db = try connect()
                 let sink = try LibrarySink(db, root: source.path)
+                if source.managedProvider != nil {
+                    let includeShared = source.managedProvider == "drive" && Prefs.cloudSharedDrives(for: source.id)
+                    try db.exec("BEGIN")
+                    let outcome = try LibraryCloud.scanDelta(
+                        source, sink: sink, includeShared: includeShared, progress: progress)
+                    try db.exec("COMMIT")
+                    switch outcome {
+                    case .full:
+                        try publish(source, into: db, gaps: 0, progress: progress)
+                    case .delta(let items, let deletedIDs):
+                        try applyCloudDelta(source, items: items, deletedIDs: deletedIDs, into: db, progress: progress)
+                    }
+                    return
+                }
                 try db.exec("BEGIN")
                 try LibraryCloud.scan(source, sink: sink, progress: progress)
                 try db.exec("COMMIT")
@@ -224,6 +238,48 @@ extension LibraryStore {
             case .failed(let message): throw LibraryError(message)
             case .finished: _ = try capture.finish(progress)
             }
+        }
+    }
+
+    func applyCloudDelta(
+        _ s: LibrarySource,
+        items: [LibraryRecord],
+        deletedIDs: [String],
+        into db: LibrarySQL,
+        progress: ScanProgress
+    ) throws {
+        if progress.isCancelled { throw CancellationError() }
+        try db.exec("CREATE TEMP TABLE IF NOT EXISTS target(id TEXT,volume TEXT,scanned INTEGER,gaps INTEGER)")
+        try db.exec("DELETE FROM target")
+        try db.transaction {
+            guard
+                try db.scalar(
+                    "SELECT count(*) FROM sources WHERE id=? AND scanned=? AND volume=? AND identity=?",
+                    [s.id, s.scanned, s.volume, s.identity]) == 1
+            else {
+                throw LibraryError("This source was updated in another window. Refresh the library.")
+            }
+            for delID in deletedIDs where !delID.isEmpty {
+                try db.write("DELETE FROM entries WHERE source=? AND original=?", [s.id, delID])
+            }
+            for r in items {
+                if progress.isCancelled { throw CancellationError() }
+                if !r.original.isEmpty {
+                    // Remove any prior path for this cloud object ID so renames/moves never leave duplicates.
+                    try db.write("DELETE FROM entries WHERE source=? AND original=?", [s.id, r.original])
+                }
+                try db.write(
+                    """
+                    INSERT OR REPLACE INTO entries(source,path,section,original,kind,size,disk,modified,stamp,multi,fresh,owner,hash,checked)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,1,1,NULL,NULL)
+                    """,
+                    [s.id, r.path, r.section, r.original, r.kind, r.size, r.disk, r.modified, r.stamp, r.multi])
+            }
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            let stamp = max(s.scanned + 1, now)
+            try db.write("UPDATE sources SET scanned=?,gaps=0 WHERE id=?", [stamp, s.id])
+            try db.write("INSERT INTO target VALUES(?,?,?,0)", [s.id, s.volume, stamp])
+            try db.script("summarize")
         }
     }
 

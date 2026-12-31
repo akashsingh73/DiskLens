@@ -1,5 +1,14 @@
 import Foundation
 
+extension Prefs {
+    static func cloudSharedDrives(for sourceID: String) -> Bool {
+        UserDefaults.standard.bool(forKey: "cloudSharedDrives.\(sourceID)")
+    }
+    static func setCloudSharedDrives(_ enabled: Bool, for sourceID: String) {
+        UserDefaults.standard.set(enabled, forKey: "cloudSharedDrives.\(sourceID)")
+    }
+}
+
 extension LibrarySource {
     var managedProvider: String? {
         guard origin == "remote:login:drive" || origin == "remote:login:onedrive" else { return nil }
@@ -194,6 +203,64 @@ struct LibraryCloud {
         let ModTime: String?, ID: String?
     }
 
+    enum DeltaOutcome: Sendable {
+        case full
+        case delta(items: [LibraryRecord], deletedIDs: [String])
+    }
+
+    private struct DeltaResponse: Decodable {
+        let mode: String
+        let items: [Object]?
+        let deleted: [String]?
+    }
+
+    static func scanDelta(
+        _ s: LibrarySource,
+        sink: LibrarySink,
+        includeShared: Bool,
+        progress: ScanProgress,
+        helper: URL? = connector
+    ) throws -> DeltaOutcome {
+        guard s.managedProvider != nil else { throw LibraryError("Delta sync is only available for signed-in cloud accounts.") }
+        guard let helper else { throw LibraryError("This build is missing the DiskLens cloud connector.") }
+        var args = ["delta", s.identity]
+        if s.managedProvider == "drive" && includeShared {
+            args.append("--include-shared")
+        }
+        var data = Data()
+        try run(helper, args, environment: nil, progress: progress, managed: true) { chunk in
+            data.append(chunk)
+        }
+        let resp = try JSONDecoder().decode(DeltaResponse.self, from: data)
+        let iso = ISO8601DateFormatter()
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let records: [LibraryRecord] = (resp.items ?? []).compactMap { item in
+            guard !item.Path.isEmpty, !item.Path.contains("\0") else { return nil }
+            let date = item.ModTime.flatMap { fractional.date(from: $0) ?? iso.date(from: $0) }
+            return LibraryRecord(
+                path: item.Path, original: item.ID ?? "", kind: item.IsDir ? 3 : 2,
+                size: item.IsDir ? 0 : max(0, item.Size), disk: 0,
+                modified: Int64(date?.timeIntervalSince1970 ?? 0),
+                stamp: item.ModTime ?? "", multi: 0)
+        }
+        if resp.mode == "delta" {
+            return .delta(items: records, deletedIDs: resp.deleted ?? [])
+        }
+        var batch: [LibraryRecord] = []
+        for rec in records {
+            batch.append(rec)
+            progress.add(files: rec.kind == 3 ? 0 : 1, folders: rec.kind == 3 ? 1 : 0, bytes: rec.size, currentPath: rec.path)
+            if batch.count >= 512 {
+                sink.flush(&batch, progress: progress)
+                if let error = sink.failure { throw error }
+            }
+        }
+        sink.flush(&batch, progress: progress)
+        if let error = sink.failure { throw error }
+        return .full
+    }
+
     static func scan(
         _ s: LibrarySource, sink: LibrarySink, progress: ScanProgress,
         program: URL? = executable, environment: [String: String]? = nil, helper: URL? = connector
@@ -203,7 +270,11 @@ struct LibraryCloud {
         if s.managedProvider != nil {
             guard let helper else { throw LibraryError("This build is missing the DiskLens cloud connector.") }
             selected = helper
-            args = ["list", s.identity]
+            if s.managedProvider == "drive" && Prefs.cloudSharedDrives(for: s.id) {
+                args = ["list", s.identity, "--include-shared"]
+            } else {
+                args = ["list", s.identity]
+            }
         } else {
             guard let program,
                 let remote = try list(program, environment: environment).first(where: {

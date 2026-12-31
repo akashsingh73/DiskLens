@@ -713,20 +713,27 @@ extension DiskLensTests {
                     peer: paired.id, dataDir: clientDir.path, helper: peerBinary)
                 c.equal(remoteList.count, 2, "remote peer exposes 1 share and 1 snapshot")
 
-                // Pull snapshot over mTLS + gzip and import into a fresh LibraryStore.
+                // Pull snapshots including on-demand live share snapshot (v1 .disklens) and import both!
                 let pulledDir = base.appendingPathComponent("PulledSnaps")
                 try fm.createDirectory(at: pulledDir, withIntermediateDirectories: true)
                 let pulled = try PeerHelper.pullSnapshots(
-                    peer: paired.id, into: pulledDir, dataDir: clientDir.path, helper: peerBinary)
-                c.equal(pulled.count, 1, "pulled snapshot over mTLS+gzip")
+                    peer: paired.id, into: pulledDir, includeLive: true, dataDir: clientDir.path, helper: peerBinary)
+                c.equal(pulled.count, 2, "pulled static + on-demand live share snapshot over mTLS+gzip")
                 let pullLib = LibraryStore(url: base.appendingPathComponent("pulled-lib/catalogue.sqlite"))
-                try pullLib.importIndex(pulled[0], progress: ScanProgress())
-                c.equal(try pullLib.snapshot().sources.count, 1, "pulled snapshot imported directly into Library")
+                for snap in pulled {
+                    try pullLib.importIndex(snap, progress: ScanProgress())
+                }
+                c.equal(try pullLib.snapshot().sources.count, 2, "both static and live share snapshots imported into Library")
 
-                // Stream live read-only remote scan into native ScanResult!
+                // Stream live read-only remote scan into native ScanResult and confirm incremental folder callbacks!
+                var streamedFolders: [String] = []
                 let liveReport = try PeerHelper.streamScan(
                     peer: paired.id, shareID: addedShare.id, top: 20, progress: ScanProgress(),
-                    dataDir: clientDir.path, helper: peerBinary)
+                    dataDir: clientDir.path, helper: peerBinary
+                ) { update in
+                    streamedFolders.append(update.path)
+                }
+                c.expect(streamedFolders.contains("Media"), "remote scan streamed incremental Media folder update")
                 let liveResult = liveReport.toScanResult(peer: paired)
                 c.expect(liveResult.isRemote, "remote scan marked strictly read-only")
                 c.equal(liveResult.root.fileCount, 3, "remote scan found 3 files and skipped symlink")
@@ -742,6 +749,40 @@ extension DiskLensTests {
                     c.fail("unpaired peer still allowed access")
                 } catch is LibraryError { c.pass() }
             }
+
+            // Incremental cloud delta apply + SmartFilterPreset round-trip.
+            c.section("Cloud delta apply and SmartFilterPreset")
+            let deltaStore = LibraryStore(url: base.appendingPathComponent("delta-lib/catalogue.sqlite"))
+            let cloudSrc = LibrarySource(
+                name: "Google Drive · Test",
+                volume: "account:drive:" + String(repeating: "a", count: 64),
+                identity: String(repeating: "a", count: 64),
+                path: "Google Drive · Test:",
+                origin: "remote:login:drive")
+            try deltaStore.register(cloudSrc)
+            let deltaDB = try deltaStore.connect()
+            let initialRecs = [
+                LibraryRecord(path: "Docs/old.txt", original: "cid-1", kind: 2, size: 100, disk: 0, modified: 10, stamp: "t1", multi: 0),
+                LibraryRecord(path: "Docs/remove.txt", original: "cid-2", kind: 2, size: 50, disk: 0, modified: 10, stamp: "t1", multi: 0),
+            ]
+            try deltaStore.applyCloudDelta(cloudSrc, items: initialRecs, deletedIDs: [], into: deltaDB, progress: ScanProgress())
+            let savedCloud = try deltaStore.snapshot().sources.first.unwrap()
+            let movedRecs = [
+                LibraryRecord(path: "Archive/renamed.txt", original: "cid-1", kind: 2, size: 220, disk: 0, modified: 20, stamp: "t2", multi: 0),
+                LibraryRecord(path: "New/added.raw", original: "cid-3", kind: 2, size: 900, disk: 0, modified: 25, stamp: "t2", multi: 0),
+            ]
+            try deltaStore.applyCloudDelta(savedCloud, items: movedRecs, deletedIDs: ["cid-2"], into: deltaDB, progress: ScanProgress())
+            let afterSnap = try deltaStore.snapshot()
+            c.equal(afterSnap.totals.files, 2, "delta rename+delete+add leaves 2 live cloud files")
+            c.equal(afterSnap.totals.logical, 1120, "delta logical total updated accurately")
+            let deltaQuery = try deltaStore.report(LibraryQuery(page: .files, source: savedCloud.id, sort: 2))
+            c.equal(deltaQuery.rows.map(\.path), ["Archive/renamed.txt", "New/added.raw"], "rename removed old path with no duplicate")
+
+            let preset = SmartFilterPreset(
+                id: "p1", name: "Big RAW", page: .files, kind: 1, minSize: 50_000_000, minAgeDays: 365, ext: "raw", sort: 0)
+            let encodedPreset = try JSONEncoder().encode([preset])
+            let decodedPreset = try JSONDecoder().decode([SmartFilterPreset].self, from: encodedPreset)
+            c.equal(decodedPreset, [preset], "SmartFilterPreset encodes and decodes cleanly")
 
         } catch { c.fail("Library: \(error.localizedDescription) \(error)") }
     }

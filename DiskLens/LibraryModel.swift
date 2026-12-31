@@ -36,8 +36,11 @@ final class LibraryModel: ObservableObject {
     @Published var syncAutoExport = Prefs.syncAutoExportValue {
         didSet { UserDefaults.standard.set(syncAutoExport, forKey: Prefs.syncAutoExport) }
     }
+    @Published var syncHasPassphrase = WatchSyncKeychain.load() != nil
     @Published var syncMessage = ""
     @Published var syncWarnings: [String] = []
+    @Published var smartFilters: [SmartFilterPreset] = SmartFilterPreset.loadAll()
+    private var didAutoSyncOnLaunch = false
     // Tailnet / LAN Peers (Phases 2 & 3)
     @Published var peerIdentity: PeerIdentity?
     @Published var tailscale = TailscaleStatusInfo(available: false, note: nil, peers: [])
@@ -126,6 +129,7 @@ final class LibraryModel: ObservableObject {
                 } else {
                     loadRows()
                 }
+                autoSyncWatchFolderOnce()
             case .failure(let problem): error = problem.localizedDescription
             }
         }
@@ -339,11 +343,12 @@ final class LibraryModel: ObservableObject {
             return
         }
         let exportLocal = syncAutoExport
+        let effectivePass = (passphrase?.isEmpty == false) ? passphrase : WatchSyncKeychain.load()
         let folderURL = URL(fileURLWithPath: folderPath, isDirectory: true)
         perform("Syncing watch folder") { store, flag in
             try LibraryWatchSync.sync(
                 store: store, folder: folderURL, exportLocal: exportLocal,
-                passphrase: passphrase, progress: flag)
+                passphrase: effectivePass, progress: flag)
         } done: { [self] result in
             syncMessage = result.summary
             syncWarnings = result.warnings
@@ -351,9 +356,75 @@ final class LibraryModel: ObservableObject {
         }
     }
 
+    func saveSyncPassphrase(_ passphrase: String) {
+        if WatchSyncKeychain.save(passphrase) {
+            syncHasPassphrase = !passphrase.isEmpty
+            syncMessage = passphrase.isEmpty
+                ? "Removed Watch Folder passphrase from Keychain."
+                : "Saved Watch Folder passphrase in macOS Keychain."
+        } else {
+            error = "Could not save passphrase to macOS Keychain."
+        }
+    }
+
+    func clearSyncPassphrase() {
+        _ = WatchSyncKeychain.delete()
+        syncHasPassphrase = false
+        syncMessage = "Removed Watch Folder passphrase from Keychain."
+    }
+
     func autoSyncWatchFolder() {
         guard !busy, syncEnabled, !syncFolder.isEmpty else { return }
         syncWatchFolder()
+    }
+
+    func autoSyncWatchFolderOnce() {
+        guard !didAutoSyncOnLaunch else { return }
+        didAutoSyncOnLaunch = true
+        autoSyncWatchFolder()
+    }
+
+    func saveCurrentSmartFilter(name: String) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let preset = SmartFilterPreset(
+            id: UUID().uuidString,
+            name: clean,
+            page: query.page,
+            kind: query.kind,
+            minSize: query.minSize,
+            minAgeDays: query.minAgeDays,
+            ext: query.ext.trimmingCharacters(in: .whitespacesAndNewlines),
+            sort: query.sort)
+        smartFilters.removeAll { $0.name.lowercased() == clean.lowercased() }
+        smartFilters.append(preset)
+        SmartFilterPreset.saveAll(smartFilters)
+    }
+
+    func deleteSmartFilter(_ preset: SmartFilterPreset) {
+        smartFilters.removeAll { $0.id == preset.id }
+        SmartFilterPreset.saveAll(smartFilters)
+    }
+
+    func applySmartFilter(_ preset: SmartFilterPreset) {
+        var q = LibraryQuery(page: preset.page, source: query.source)
+        q.kind = preset.kind
+        q.minSize = preset.minSize
+        q.minAgeDays = preset.minAgeDays
+        q.ext = preset.ext
+        q.sort = preset.sort
+        q.offset = 0
+        query = q
+    }
+
+    func collidingSources(for warning: String) -> [LibrarySource] {
+        // Match quoted source name from LibraryWatchSync cross-OS collision warning.
+        guard let start = warning.firstIndex(of: "“"),
+              let end = warning.firstIndex(of: "”"),
+              start < end
+        else { return [] }
+        let target = String(warning[warning.index(after: start)..<end]).lowercased()
+        return snapshot.sources.filter { $0.device.isEmpty && !$0.isRemote && $0.name.lowercased() == target }
     }
 
     func loadPeers() {
@@ -451,7 +522,7 @@ final class LibraryModel: ObservableObject {
             let temp = FileManager.default.temporaryDirectory.appendingPathComponent("disklens-pull-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: temp) }
-            let files = try PeerHelper.pullSnapshots(peer: peer.id, into: temp)
+            let files = try PeerHelper.pullSnapshots(peer: peer.id, into: temp, includeLive: true)
             var imported = 0
             for file in files {
                 if flag.isCancelled { throw CancellationError() }

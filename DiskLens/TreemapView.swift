@@ -348,7 +348,7 @@ private struct TreemapTiles: View, Equatable {
         if let detail {
             let detailText = Text("  " + detail).font(.system(size: size - 1, weight: .regular))
                 .foregroundColor(.white.opacity(0.85))
-            let both = layer.resolve(nameText + detailText)
+            let both = layer.resolve(Text("\(nameText)\(detailText)"))
             if both.measure(in: CGSize(width: CGFloat.greatestFiniteMagnitude, height: box.height)).width <= box.width {
                 layer.draw(both, at: CGPoint(x: box.minX, y: box.midY), anchor: .leading)
                 return

@@ -919,8 +919,39 @@ private struct LibraryFiles: View {
                         q.offset = 0
                         model.query = q
                     }.buttonStyle(.link)
+                    Button("Save View") {
+                        let parts = [
+                            model.query.minSize > 0 ? "≥\(SizeFormat.bytes(model.query.minSize))" : "",
+                            model.query.minAgeDays > 0 ? "\(model.query.minAgeDays)d+" : "",
+                            model.query.ext.isEmpty ? "" : ".\(model.query.ext.trimmingCharacters(in: CharacterSet(charactersIn: "*.")))",
+                        ].filter { !$0.isEmpty }
+                        model.saveCurrentSmartFilter(name: parts.joined(separator: " "))
+                    }.buttonStyle(.bordered).controlSize(.small)
                 }
                 Spacer()
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    Text("Views").font(.caption).foregroundStyle(.secondary)
+                    ForEach(SmartFilterPreset.builtIns) { preset in
+                        Button(preset.name) {
+                            model.applySmartFilter(preset)
+                        }.buttonStyle(.bordered).controlSize(.mini)
+                    }
+                    ForEach(model.smartFilters) { preset in
+                        HStack(spacing: 3) {
+                            Button(preset.name) { model.applySmartFilter(preset) }
+                                .buttonStyle(.plain).font(.caption)
+                            Button {
+                                model.deleteSmartFilter(preset)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").font(.caption2).foregroundStyle(.secondary)
+                            }.buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                    }
+                }
             }
         }
         if r.rows.isEmpty && !model.reading {
@@ -1249,9 +1280,29 @@ private struct LibraryCompare: View {
     }
 }
 
+private final class PeersUIState: ObservableObject {
+    @Published var syncPassphraseDraft = ""
+    @Published var editingPassphrase = false
+}
+
 private struct LibraryPeers: View {
     @ObservedObject var model: LibraryModel
     @ObservedObject var scanner: AppModel
+    @StateObject private var ui = PeersUIState()
+    private let warningAmber = Color(red: 0.68, green: 0.45, blue: 0.0)
+
+    private func isAlreadyPaired(_ ts: TailscalePeerInfo) -> Bool {
+        let host = ts.host_name.lowercased()
+        let dns = ts.dns_name.lowercased()
+        let ip = ts.ip.lowercased()
+        return model.pairedPeers.contains { p in
+            let addr = p.address.lowercased()
+            let name = p.name.lowercased()
+            return (!dns.isEmpty && addr.contains(dns))
+                || (!ip.isEmpty && addr.contains(ip))
+                || (!host.isEmpty && (name == host || addr.hasPrefix(host + ":")))
+        }
+    }
 
     var body: some View {
         ScrollView {
@@ -1291,12 +1342,52 @@ private struct LibraryPeers: View {
                     }
                     Toggle("Auto-export local sources after each scan", isOn: $model.syncAutoExport)
                         .font(.callout)
+                    HStack(spacing: 8) {
+                        Image(systemName: model.syncHasPassphrase ? "lock.fill" : "lock.open")
+                            .foregroundStyle(model.syncHasPassphrase ? Color.green : .secondary)
+                        Text(model.syncHasPassphrase
+                             ? "Snapshots encrypted with Keychain passphrase"
+                             : "Snapshots unencrypted (optional Keychain passphrase)")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button(model.syncHasPassphrase ? "Change…" : "Set Passphrase…") {
+                            ui.editingPassphrase.toggle()
+                        }.buttonStyle(.link).font(.caption)
+                        if model.syncHasPassphrase {
+                            Button("Clear") { model.clearSyncPassphrase() }
+                                .buttonStyle(.link).font(.caption)
+                        }
+                    }
+                    if ui.editingPassphrase {
+                        HStack(spacing: 8) {
+                            SecureField("Passphrase stored in macOS Keychain", text: $ui.syncPassphraseDraft)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Save") {
+                                model.saveSyncPassphrase(ui.syncPassphraseDraft)
+                                ui.syncPassphraseDraft = ""
+                                ui.editingPassphrase = false
+                            }.disabled(ui.syncPassphraseDraft.isEmpty)
+                            Button("Cancel") {
+                                ui.syncPassphraseDraft = ""
+                                ui.editingPassphrase = false
+                            }
+                        }
+                    }
                     if !model.syncMessage.isEmpty {
                         Text(model.syncMessage).font(.caption).foregroundStyle(.secondary)
                     }
                     ForEach(model.syncWarnings, id: \.self) { warning in
-                        Label(warning, systemImage: "exclamationmark.triangle")
-                            .font(.caption).foregroundStyle(.orange)
+                        HStack(alignment: .center, spacing: 8) {
+                            Label(warning, systemImage: "exclamationmark.triangle")
+                                .font(.caption).foregroundStyle(warningAmber)
+                            let matches = model.collidingSources(for: warning)
+                            if let first = matches.first {
+                                Spacer()
+                                Button("Set Disk ID…") {
+                                    model.sheet = .source(first, false)
+                                }.buttonStyle(.bordered).controlSize(.mini)
+                            }
+                        }
                     }
                 }.card(padding: 18)
 
@@ -1312,7 +1403,7 @@ private struct LibraryPeers: View {
                     if PeerHelper.executable == nil {
                         Label("This build does not include disklens-peer. Rebuild with Go to enable peer sync and live remote scans.",
                               systemImage: "exclamationmark.triangle")
-                            .font(.callout).foregroundStyle(.orange)
+                            .font(.callout).foregroundStyle(warningAmber)
                     }
                     if !model.peerNote.isEmpty {
                         Text(model.peerNote).font(.caption).foregroundStyle(.secondary)
@@ -1331,9 +1422,15 @@ private struct LibraryPeers: View {
                                             .font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Button("Pair…") {
-                                        model.sheet = .pairPeer(address: peer.dialAddress, name: peer.host_name)
-                                    }.disabled(model.busy || !peer.online || PeerHelper.executable == nil)
+                                    if isAlreadyPaired(peer) {
+                                        Label("Paired", systemImage: "checkmark.circle.fill")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(Color.green)
+                                    } else {
+                                        Button("Pair…") {
+                                            model.sheet = .pairPeer(address: peer.dialAddress, name: peer.host_name)
+                                        }.disabled(model.busy || !peer.online || PeerHelper.executable == nil)
+                                    }
                                 }.padding(.vertical, 3)
                             }
                             Divider()
@@ -1370,8 +1467,20 @@ private struct LibraryPeers: View {
                                                 Image(systemName: item.kind == "share" ? "externaldrive.connected.to.line.below" : "shippingbox")
                                                     .foregroundStyle(.secondary)
                                                 Text(item.name).lineLimit(1)
-                                                Text(item.kind == "share" ? "Live share" : "Snapshot")
-                                                    .font(.caption).foregroundStyle(.secondary)
+                                                if item.kind == "share" {
+                                                    Text("Live share")
+                                                        .font(.caption).foregroundStyle(.secondary)
+                                                } else {
+                                                    let meta = [
+                                                        "Snapshot",
+                                                        item.size.map { SizeFormat.bytes($0) },
+                                                        item.modified.map {
+                                                            Date(timeIntervalSince1970: Double($0)).formatted(date: .abbreviated, time: .shortened)
+                                                        },
+                                                    ].compactMap { $0 }.joined(separator: " · ")
+                                                    Text(meta)
+                                                        .font(.caption).foregroundStyle(.secondary)
+                                                }
                                                 Spacer()
                                                 if item.kind == "share" {
                                                     Button("Scan Live") {
@@ -1421,15 +1530,22 @@ private struct LibraryPeers: View {
                         }
                     }
                     if let code = model.activePairCode {
-                        HStack(spacing: 12) {
-                            Text(code.code)
-                                .font(.title2.weight(.semibold).monospaced())
-                                .padding(.horizontal, 12).padding(.vertical, 6)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.12)))
-                            Text("Single-use · expires \(Date(timeIntervalSince1970: Double(code.expires_at)).formatted(date: .omitted, time: .shortened))")
-                                .font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Copy") { model.copy(code.code) }.controlSize(.small)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 12) {
+                                Text(code.code)
+                                    .font(.title2.weight(.semibold).monospaced())
+                                    .padding(.horizontal, 12).padding(.vertical, 6)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.12)))
+                                Text("Single-use · expires \(Date(timeIntervalSince1970: Double(code.expires_at)).formatted(date: .omitted, time: .shortened))")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                Button("Copy") { model.copy(code.code) }.controlSize(.small)
+                            }
+                            if !model.peerServer.running {
+                                Label("Turn on “Share This Mac (Read-Only)” above so the other computer can connect.",
+                                      systemImage: "exclamationmark.triangle")
+                                    .font(.caption).foregroundStyle(warningAmber)
+                            }
                         }
                     }
                     Divider()
@@ -1517,6 +1633,7 @@ private final class LibraryDraft: ObservableObject {
     @Published var pairName = ""
     @Published var validation = ""
     @Published var expanded = false
+    @Published var includeSharedDrives = false
 }
 
 private struct LibraryForm: View {
@@ -1557,6 +1674,11 @@ private struct LibraryForm: View {
                         "Give every volume on the same physical disk the same ID. Protection counts only distinct labelled disks. Editing the ID applies to all sources on this volume."
                     )
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else if !adding && s.managedProvider == "drive" {
+                    Toggle("Include Google Shared Drives on refresh", isOn: $draft.includeSharedDrives)
+                        .font(.callout)
+                    Text("Uses incremental delta sync on Google Drive. Toggling Shared Drives triggers a full refresh once.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if adding {
                     Text("Indexing saves paths, sizes and dates locally. No file contents are copied.").font(.callout)
@@ -1573,7 +1695,14 @@ private struct LibraryForm: View {
                     }
                     Button(adding ? "Add and Index" : "Save") {
                         dismiss()
-                        if adding { model.add([draft.source], scan: true) } else { model.update(draft.source) }
+                        if adding {
+                            model.add([draft.source], scan: true)
+                        } else {
+                            if s.managedProvider == "drive" {
+                                Prefs.setCloudSharedDrives(draft.includeSharedDrives, for: s.id)
+                            }
+                            model.update(draft.source)
+                        }
                     }.keyboardShortcut(.defaultAction).disabled(emptyName)
                 }
             case .project(let part):
@@ -1724,7 +1853,9 @@ private struct LibraryForm: View {
         .padding(24).frame(width: 500)
         .onAppear {
             switch item {
-            case .source(let s, _): draft.source = s
+            case .source(let s, _):
+                draft.source = s
+                draft.includeSharedDrives = Prefs.cloudSharedDrives(for: s.id)
             case .project(let p): draft.project = p.project
             case .cloud(let accounts): draft.remote = accounts.remotes.first?.name ?? ""
             case .pairPeer(let address, let name):

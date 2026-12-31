@@ -451,11 +451,82 @@ final class AppModel: ObservableObject {
             }
         }
 
+        // Seed a live remote ScanResult so incoming folder completion events render immediately.
+        let displayRoot = "peer://\(peer.name)/\(share.name)"
+        let liveRoot = Node(name: share.name, parent: nil)
+        liveRoot.rootPath = displayRoot
+        let liveResult = ScanResult(
+            root: liveRoot,
+            rootPath: displayRoot,
+            displayName: "\(peer.name) · \(share.name)",
+            started: started,
+            rootDevice: 0,
+            topCount: max(100, topCount))
+        liveResult.remotePeerID = peer.id
+        liveResult.remoteShareID = share.id
+        liveResult.remotePeerName = peer.name
+        liveScan = liveResult
+        result = liveResult
+        selection = liveRoot
+        backStack = []
+        forwardStack = []
+
         DiskThreads.start { [weak self] in
             do {
                 let report = try PeerHelper.streamScan(
                     peer: peer.id, shareID: share.id, top: topCount, progress: progress,
-                    dataDir: dataDir, helper: helper)
+                    dataDir: dataDir, helper: helper
+                ) { update in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self, self.activeProgress === progress, self.liveScan === liveResult else { return }
+                            let parts = update.path.split(separator: "/").map(String.init)
+                            guard !parts.isEmpty else { return }
+                            var parent = liveResult.root
+                            for component in parts.dropLast() {
+                                if let existing = parent.children.first(where: { $0.name == component }) {
+                                    parent = existing
+                                } else {
+                                    let placeholder = Node(name: component, parent: parent)
+                                    parent.children.append(placeholder)
+                                    parent = placeholder
+                                }
+                            }
+                            let leafName = parts.last!
+                            let node: Node
+                            if let existing = parent.children.first(where: { $0.name == leafName }) {
+                                node = existing
+                            } else {
+                                let created = Node(name: leafName, parent: parent)
+                                parent.children.append(created)
+                                node = created
+                            }
+                            node.size = update.size
+                            node.allocated = update.allocated
+                            node.fileCount = update.files
+                            node.folderCount = update.folders
+                            node.ownSize = update.own_size
+                            node.ownAllocated = update.own_allocated
+                            node.ownFileCount = update.own_files
+                            node.newest = update.newest
+                            node.ownNewest = update.own_newest
+                            node.hidden = update.hidden ?? false
+                            node.unreadable = update.unreadable ?? false
+                            parent.children.sort { $0.allocated > $1.allocated }
+                            // Recompute ancestor totals up to root for responsive treemap/bars.
+                            var cur: Node? = parent
+                            while let ancestor = cur {
+                                ancestor.size = ancestor.ownSize + ancestor.children.reduce(0) { $0 + $1.size }
+                                ancestor.allocated = ancestor.ownAllocated + ancestor.children.reduce(0) { $0 + $1.allocated }
+                                ancestor.fileCount = ancestor.ownFileCount + ancestor.children.reduce(0) { $0 + $1.fileCount }
+                                ancestor.folderCount = ancestor.children.reduce(0) { $0 + 1 + $1.folderCount }
+                                ancestor.children.sort { $0.allocated > $1.allocated }
+                                cur = ancestor.parent
+                            }
+                            self.version += 1
+                        }
+                    }
+                }
                 let scanResult = report.toScanResult(peer: peer)
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
