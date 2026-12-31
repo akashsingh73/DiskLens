@@ -3,63 +3,77 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
-	"github.com/rclone/rclone/lib/oauthutil"
 	"github.com/zalando/go-keyring"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"time"
 )
 
-// Run the actual provider setup through the local redirect. Capture the
-// first redirect without visiting the provider, then cancel without tokens.
+// Run the pure-Go OAuth 2.0 + PKCE flow through the local loopback listener.
+// Capture the authorization URL without following the external redirect.
 func TestProviderConsent(t *testing.T) {
-	old := oauthutil.OpenURL
-	defer func() { oauthutil.OpenURL = old }()
-	for _, provider := range []string{"drive", "onedrive", "drive"} {
+	old := openBrowser
+	defer func() { openBrowser = old }()
+	cases := []struct {
+		provider string
+		app      oauthApp
+		host     string
+		scope    string
+	}{
+		{"drive", oauthApp{ID: "test.apps.googleusercontent.com", Secret: "sec"}, "accounts.google.com", "https://www.googleapis.com/auth/drive.metadata.readonly"},
+		{"onedrive", oauthApp{ID: "12345678-1234-1234-1234-1234567890ab"}, "login.microsoftonline.com", "Files.Read offline_access User.Read"},
+		{"dropbox", oauthApp{ID: "dbxappkey123"}, "www.dropbox.com", "files.metadata.read account_info.read"},
+	}
+	for _, tc := range cases {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		called := false
-		oauthutil.OpenURL = func(local string) error {
+		openBrowser = func(authURL string) error {
 			defer cancel()
 			called = true
-			c := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-			if !strings.HasPrefix(local, "http://127.0.0.1:") {
-				t.Fatal("not loopback")
-			}
-			res, err := c.Get(local)
+			dst, err := url.Parse(authURL)
 			if err != nil {
-				t.Fatal("callback unavailable")
-			}
-			res.Body.Close()
-			dst, err := res.Location()
-			if err != nil {
-				t.Fatal("no redirect")
+				t.Fatalf("invalid auth URL %q: %v", authURL, err)
 			}
 			q := dst.Query()
-			if dst.Scheme != "https" || !strings.Contains(q.Get("prompt"), "select_account") || q.Get("code_challenge_method") != "S256" || q.Get("state") == "" {
-				t.Fatal("missing account chooser, PKCE or state")
+			if dst.Scheme != "https" || dst.Host != tc.host || q.Get("code_challenge_method") != "S256" || q.Get("state") == "" {
+				t.Fatalf("unexpected OAuth URL for %s: %s", tc.provider, authURL)
 			}
-			if provider == "drive" {
-				if dst.Host != "accounts.google.com" || q.Get("scope") != "https://www.googleapis.com/auth/drive.metadata.readonly" {
-					t.Fatal("unexpected Google permissions")
-				}
-			} else if dst.Host != "login.microsoftonline.com" || q.Get("scope") != "Files.Read offline_access" {
-				t.Fatal("unexpected Microsoft permissions")
+			if !strings.HasPrefix(q.Get("redirect_uri"), "http://127.0.0.1:") {
+				t.Fatalf("redirect not loopback: %s", q.Get("redirect_uri"))
+			}
+			if q.Get("scope") != tc.scope {
+				t.Fatalf("unexpected scope for %s: got %q want %q", tc.provider, q.Get("scope"), tc.scope)
+			}
+			if tc.provider == "drive" && !strings.Contains(q.Get("prompt"), "select_account") {
+				t.Fatal("Google prompt missing select_account")
+			}
+			if tc.provider == "dropbox" && q.Get("token_access_type") != "offline" {
+				t.Fatal("Dropbox missing offline token_access_type")
 			}
 			return nil
 		}
-		c := connection{Provider: provider}
+		c := connection{Provider: tc.provider, App: tc.app}
 		err := authorize(ctx, &c)
 		cancel()
 		if !called {
-			t.Fatalf("provider %s did not start local sign-in: %v", provider, err)
+			t.Fatalf("provider %s did not launch browser: %v", tc.provider, err)
 		}
 		if err == nil || c.Token != "" {
 			t.Fatal("cancelled login stored credentials")
 		}
+	}
+
+	// Missing custom client must exit 6 (never call a shared rclone client).
+	c := connection{Provider: "drive"}
+	if err := authorize(context.Background(), &c); !errors.Is(err, errMissingClient) || classifyAuthError(err) != 6 {
+		t.Fatalf("expected errMissingClient (exit 6), got %v", err)
 	}
 }
 
@@ -157,14 +171,15 @@ func TestResumeAndDesktopClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, entry := range []connection{{Provider: "drive"}, {Provider: "drive", App: app}, {Provider: "onedrive"}} {
+	for _, entry := range []connection{
+		{Provider: "drive", App: app},
+		{Provider: "onedrive", App: oauthApp{ID: "12345678-1234-1234-1234-1234567890ab"}},
+		{Provider: "dropbox", App: oauthApp{ID: "dbxappkey123"}},
+	} {
 		entry.Token = `{"token_type":"Bearer","access_token":"mock","refresh_token":"mock","expiry":"2100-01-01T00:00:00Z"}`
-		client, cfg, err := session(context.Background(), entry)
-		if err != nil || client == nil || cfg["token"] == "" {
-			t.Fatal("unable to restore session", entry.Provider)
-		}
-		if entry.App.ID != "" && (cfg["client_id"] != app.ID || cfg["token_url"] != "") {
-			t.Fatal("incorrect desktop client import")
+		client, tokenNow, err := session(context.Background(), entry)
+		if err != nil || client == nil || tokenNow() == "" {
+			t.Fatal("unable to restore session", entry.Provider, err)
 		}
 	}
 }
@@ -300,6 +315,145 @@ func TestGoogleSharedDrivesAndDelta(t *testing.T) {
 	}
 	if len(dBatch.Deleted) != 1 || dBatch.Deleted[0] != "gone1" {
 		t.Fatalf("expected deleted ID gone1, got %+v", dBatch.Deleted)
+	}
+}
+
+func TestClientConfigCommands(t *testing.T) {
+	keyring.MockInit()
+	store := vault{t.TempDir()}
+
+	var out bytes.Buffer
+	if code := runWithStdin(context.Background(), []string{"client-set", "drive"},
+		strings.NewReader(`{"client_id":"1234567890.apps.googleusercontent.com","client_secret":"super-secret-value"}`),
+		&out, store); code != 0 {
+		t.Fatalf("client-set drive failed with code %d", code)
+	}
+	if strings.Contains(out.String(), "super-secret-value") {
+		t.Fatal("client-set leaked secret to stdout")
+	}
+
+	out.Reset()
+	if code := runWithStdin(context.Background(), []string{"client-status"}, nil, &out, store); code != 0 {
+		t.Fatalf("client-status failed with code %d", code)
+	}
+	if !strings.Contains(out.String(), `"configured":true`) || strings.Contains(out.String(), "super-secret-value") {
+		t.Fatalf("unexpected client-status output: %s", out.String())
+	}
+
+	if code := runWithStdin(context.Background(), []string{"client-clear", "drive"}, nil, &out, store); code != 0 {
+		t.Fatalf("client-clear failed with code %d", code)
+	}
+	out.Reset()
+	_ = runWithStdin(context.Background(), []string{"client-status"}, nil, &out, store)
+	if !strings.Contains(out.String(), `"drive":{"configured":false}`) {
+		t.Fatalf("expected drive cleared, got %s", out.String())
+	}
+}
+
+func TestDropboxDeltaAndReset(t *testing.T) {
+	ctx := context.Background()
+	var step int
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		step++
+		switch step {
+		case 1:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"account_id":"dbid:1","email":"db@example.test"}`))}, nil
+		case 2:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{
+				"entries":[
+					{".tag":"folder","id":"id:f1","name":"Docs","path_display":"/Docs"},
+					{".tag":"file","id":"id:1","name":"a.pdf","path_display":"/Docs/a.pdf","size":42,"server_modified":"2026-01-01T00:00:00Z"}
+				],
+				"cursor":"cur1","has_more":false
+			}`))}, nil
+		case 3:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{
+				"entries":[
+					{".tag":"deleted","id":"id:1","name":"a.pdf","path_display":"/Docs/a.pdf"},
+					{".tag":"file","id":"id:2","name":"b.txt","path_display":"/b.txt","size":7}
+				],
+				"cursor":"cur2","has_more":false
+			}`))}, nil
+		case 4:
+			return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(strings.NewReader(`{"error_summary":"reset"}`))}, nil
+		case 5:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"entries":[],"cursor":"cur3","has_more":false}`))}, nil
+		default:
+			return nil, errors.New("unexpected Dropbox call")
+		}
+	})
+	client := &http.Client{Transport: rt}
+	acc, err := dropboxIdentify(ctx, client)
+	if err != nil || acc.Provider != "dropbox" || acc.Name != "db@example.test" {
+		t.Fatalf("dropboxIdentify failed: %+v %v", acc, err)
+	}
+	b1, cur1, err := dropboxDelta(ctx, client, "", func() error { return nil })
+	if err != nil || b1.Mode != "full" || cur1 != "cur1" || len(b1.Items) != 2 || b1.Items[1].Path != "Docs/a.pdf" {
+		t.Fatalf("dropbox full delta failed: %+v cur=%q err=%v", b1, cur1, err)
+	}
+	b2, cur2, err := dropboxDelta(ctx, client, cur1, func() error { return nil })
+	if err != nil || b2.Mode != "delta" || cur2 != "cur2" || len(b2.Deleted) != 1 || b2.Items[0].Path != "b.txt" {
+		t.Fatalf("dropbox incremental delta failed: %+v cur=%q err=%v", b2, cur2, err)
+	}
+	b3, cur3, err := dropboxDelta(ctx, client, cur2, func() error { return nil })
+	if err != nil || b3.Mode != "full" || cur3 != "cur3" {
+		t.Fatalf("dropbox 409 reset failed: %+v cur=%q err=%v", b3, cur3, err)
+	}
+}
+
+func TestS3SigV4AndListObjectsV2(t *testing.T) {
+	keyring.MockInit()
+	var sawSigV4 bool
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		auth := r.Header.Get("Authorization")
+		if strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/") && r.Header.Get("X-Amz-Content-Sha256") != "" {
+			sawSigV4 = true
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Query().Get("continuation-token") == "" {
+			_, _ = io.WriteString(w, `<ListBucketResult>
+				<IsTruncated>true</IsTruncated>
+				<NextContinuationToken>p2</NextContinuationToken>
+				<Contents><Key>photos/</Key><Size>0</Size></Contents>
+				<Contents><Key>photos/a.jpg</Key><Size>1024</Size><LastModified>2026-02-01T12:00:00Z</LastModified></Contents>
+			</ListBucketResult>`)
+		} else {
+			_, _ = io.WriteString(w, `<ListBucketResult>
+				<IsTruncated>false</IsTruncated>
+				<Contents><Key>photos/b.raw</Key><Size>4096</Size><LastModified>2026-02-02T12:00:00Z</LastModified></Contents>
+			</ListBucketResult>`)
+		}
+	}))
+	defer srv.Close()
+
+	store := vault{t.TempDir()}
+	var out bytes.Buffer
+	payload := `{"endpoint":"` + srv.URL + `","region":"us-east-1","bucket":"archive","prefix":"photos/","access_key":"AKIAEXAMPLE","secret_key":"SECRETEXAMPLE","path_style":true}`
+	if code := runWithStdin(context.Background(), []string{"login-s3"}, strings.NewReader(payload), &out, store); code != 0 {
+		t.Fatalf("login-s3 failed with code %d", code)
+	}
+	if !sawSigV4 {
+		t.Fatal("missing AWS4-HMAC-SHA256 signature header")
+	}
+	if strings.Contains(out.String(), "SECRETEXAMPLE") {
+		t.Fatal("login-s3 leaked secret key")
+	}
+	// Extract account id from login-s3 JSON response and list all pages.
+	var acc account
+	if err := json.Unmarshal(out.Bytes(), &acc); err != nil {
+		t.Fatalf("invalid login-s3 JSON %q: %v", out.String(), err)
+	}
+	out.Reset()
+	if code := runWithStdin(context.Background(), []string{"list", acc.ID}, nil, &out, store); code != 0 {
+		t.Fatalf("list s3 failed with code %d", code)
+	}
+	if !strings.Contains(out.String(), `"Path":"a.jpg"`) || !strings.Contains(out.String(), `"Path":"b.raw"`) {
+		t.Fatalf("unexpected S3 listing output: %s", out.String())
+	}
+	if calls < 2 {
+		t.Fatalf("expected multi-page S3 listing, got %d calls", calls)
 	}
 }
 

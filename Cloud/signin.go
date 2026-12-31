@@ -1,23 +1,28 @@
-// DiskLens Cloud runs one request per process. The rclone provider backends
-// handle consent and refresh. We never load the user's rclone configuration.
+// DiskLens Cloud runs one request per process with zero embedded rclone.
+// OAuth 2.0 + PKCE (S256) and token refresh use golang.org/x/oauth2 directly.
 package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"html"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
-	_ "github.com/rclone/rclone/backend/drive"
-	_ "github.com/rclone/rclone/backend/onedrive"
-	"github.com/rclone/rclone/fs"
-	"github.com/rclone/rclone/fs/config/configmap"
-	"github.com/rclone/rclone/lib/oauthutil"
 	"golang.org/x/oauth2"
 )
 
@@ -27,17 +32,54 @@ type account struct {
 	Provider string `json:"provider"`
 }
 
-type googleApp struct {
+type oauthApp struct {
 	ID     string `json:"client_id"`
-	Secret string `json:"client_secret"`
+	Secret string `json:"client_secret,omitempty"`
+	Tenant string `json:"tenant,omitempty"`
 }
 
 type connection struct {
 	Provider     string
-	App          googleApp
+	App          oauthApp
+	S3           *s3Config `json:"s3,omitempty"`
 	Token        string
 	DeltaToken   string `json:"delta_token,omitempty"`
 	SharedDrives bool   `json:"shared_drives,omitempty"`
+}
+
+var errMissingClient = errors.New("missing oauth client")
+
+// Overridable in tests so loopback OAuth flows can be exercised without opening a browser.
+var openBrowser = launchBrowser
+
+func launchBrowser(rawURL string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", rawURL)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
+	default:
+		cmd = exec.Command("xdg-open", rawURL)
+	}
+	return cmd.Start()
+}
+
+func clientVaultKey(provider string) string {
+	switch provider {
+	case "drive":
+		return desktopKey // "google-desktop" (keeps compatibility with existing saved clients)
+	case "onedrive":
+		return "onedrive-desktop"
+	case "dropbox":
+		return "dropbox-desktop"
+	default:
+		return ""
+	}
+}
+
+func isOAuthProvider(provider string) bool {
+	return provider == "drive" || provider == "onedrive" || provider == "dropbox"
 }
 
 func newAccount(provider, id, name string) (account, error) {
@@ -53,70 +95,122 @@ func newAccount(provider, id, name string) (account, error) {
 	return account{key, name, provider}, nil
 }
 
-// A desktop client file supplies only the client pair. Authorization endpoints,
-// scopes, redirect address and browser are controlled by the rclone backend.
-func readDesktopClient(path string) (googleApp, error) {
-	var client struct {
-		Installed googleApp `json:"installed"`
+func validateOAuthApp(provider string, app oauthApp) (oauthApp, error) {
+	app.ID = strings.TrimSpace(app.ID)
+	app.Secret = strings.TrimSpace(app.Secret)
+	app.Tenant = strings.TrimSpace(app.Tenant)
+	switch provider {
+	case "drive":
+		if !strings.HasSuffix(app.ID, ".apps.googleusercontent.com") || app.Secret == "" {
+			return oauthApp{}, errors.New("expected a Google desktop OAuth client ID and secret")
+		}
+		app.Tenant = ""
+	case "onedrive":
+		if len(app.ID) < 8 || strings.ContainsAny(app.ID, " \t\r\n") {
+			return oauthApp{}, errors.New("expected a Microsoft Entra application (client) ID")
+		}
+		if app.Tenant == "" {
+			app.Tenant = "common"
+		}
+		if strings.ContainsAny(app.Tenant, "/\\?#@ \t\r\n") {
+			return oauthApp{}, errors.New("invalid Microsoft tenant")
+		}
+	case "dropbox":
+		if len(app.ID) < 6 || strings.ContainsAny(app.ID, " \t\r\n") {
+			return oauthApp{}, errors.New("expected a Dropbox app key")
+		}
+		app.Tenant = ""
+	default:
+		return oauthApp{}, errors.New("unknown provider")
 	}
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
-		return googleApp{}, errors.New("invalid client file")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil || json.Unmarshal(data, &client) != nil ||
-		!strings.HasSuffix(client.Installed.ID, ".apps.googleusercontent.com") || client.Installed.Secret == "" {
-		return googleApp{}, errors.New("expected a Google desktop client")
-	}
-	return client.Installed, nil
+	return app, nil
 }
 
-func backend(c connection) (*fs.RegInfo, configmap.Simple, error) {
-	cfg := configmap.Simple{}
-	switch c.Provider {
-	case "drive":
-		cfg["scope"] = "drive.metadata.readonly"
-		if c.App.ID != "" {
-			cfg["client_id"] = c.App.ID
-			cfg["client_secret"] = c.App.Secret
-		}
-	case "onedrive":
-		cfg["region"] = "global"
-		cfg["access_scopes"] = "Files.Read offline_access"
-	default:
-		return nil, nil, errors.New("unknown service")
+// A desktop client file supplies only the client pair. Authorization endpoints,
+// scopes, redirect address and browser are always controlled by DiskLens.
+func readDesktopClient(path string) (oauthApp, error) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+		return oauthApp{}, errors.New("invalid client file")
 	}
-	if c.Token != "" {
-		cfg["token"] = c.Token
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return oauthApp{}, errors.New("could not read client file")
 	}
-	ri, err := fs.Find(c.Provider)
+	var wrapped struct {
+		Installed oauthApp `json:"installed"`
+	}
+	if json.Unmarshal(data, &wrapped) == nil && wrapped.Installed.ID != "" {
+		return validateOAuthApp("drive", wrapped.Installed)
+	}
+	var plain oauthApp
+	if json.Unmarshal(data, &plain) == nil && plain.ID != "" {
+		return validateOAuthApp("drive", plain)
+	}
+	return oauthApp{}, errors.New("expected a Google desktop client")
+}
+
+func oauthConfigFor(provider string, app oauthApp, redirectURL string) (*oauth2.Config, []oauth2.AuthCodeOption, error) {
+	validated, err := validateOAuthApp(provider, app)
 	if err != nil {
 		return nil, nil, err
 	}
-	// Customize this invocation, leaving the process-wide registry intact.
-	copyRI := *ri
-	copyRI.Config = func(ctx context.Context, name string, m configmap.Mapper, in fs.ConfigIn) (*fs.ConfigOut, error) {
-		out, err := ri.Config(ctx, name, m, in)
-		if err == nil && out != nil {
-			if opts, ok := out.OAuth.(*oauthutil.Options); ok {
-				local := *opts.OAuth2Config
-				local.UsePKCE = true
-				opts.OAuth2Config = &local
-				prompt := "select_account"
-				if c.Provider == "drive" {
-					prompt = "select_account consent"
-				}
-				opts.OAuth2Opts = append(opts.OAuth2Opts, oauth2.SetAuthURLParam("prompt", prompt))
-			}
+	switch provider {
+	case "drive":
+		return &oauth2.Config{
+				ClientID:     validated.ID,
+				ClientSecret: validated.Secret,
+				RedirectURL:  redirectURL,
+				Scopes:       []string{"https://www.googleapis.com/auth/drive.metadata.readonly"},
+				Endpoint: oauth2.Endpoint{
+					AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+					TokenURL: "https://oauth2.googleapis.com/token",
+				},
+			}, []oauth2.AuthCodeOption{
+				oauth2.SetAuthURLParam("access_type", "offline"),
+				oauth2.SetAuthURLParam("prompt", "select_account consent"),
+			}, nil
+	case "onedrive":
+		tenant := validated.Tenant
+		if tenant == "" {
+			tenant = "common"
 		}
-		return out, err
+		return &oauth2.Config{
+				ClientID:     validated.ID,
+				ClientSecret: validated.Secret,
+				RedirectURL:  redirectURL,
+				Scopes:       []string{"Files.Read", "offline_access", "User.Read"},
+				Endpoint: oauth2.Endpoint{
+					AuthURL:  "https://login.microsoftonline.com/" + url.PathEscape(tenant) + "/oauth2/v2.0/authorize",
+					TokenURL: "https://login.microsoftonline.com/" + url.PathEscape(tenant) + "/oauth2/v2.0/token",
+				},
+			}, []oauth2.AuthCodeOption{
+				oauth2.SetAuthURLParam("prompt", "select_account"),
+			}, nil
+	case "dropbox":
+		return &oauth2.Config{
+				ClientID:     validated.ID,
+				ClientSecret: validated.Secret,
+				RedirectURL:  redirectURL,
+				Scopes:       []string{"files.metadata.read", "account_info.read"},
+				Endpoint: oauth2.Endpoint{
+					AuthURL:  "https://www.dropbox.com/oauth2/authorize",
+					TokenURL: "https://api.dropboxapi.com/oauth2/token",
+				},
+			}, []oauth2.AuthCodeOption{
+				oauth2.SetAuthURLParam("token_access_type", "offline"),
+			}, nil
+	default:
+		return nil, nil, errors.New("unknown service")
 	}
-	return &copyRI, cfg, nil
 }
 
 func classifyAuthError(err error) int {
 	if err == nil {
 		return 0
+	}
+	if errors.Is(err, errMissingClient) {
+		return 6
 	}
 	text := strings.ToLower(err.Error())
 	for _, code := range []string{
@@ -133,61 +227,170 @@ func classifyAuthError(err error) int {
 	return 2
 }
 
+func randomState() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func listenLoopback() (net.Listener, string, error) {
+	// Prefer 53682 so exact redirect registrations (e.g. Dropbox / Entra) work cleanly.
+	ln, err := net.Listen("tcp", "127.0.0.1:53682")
+	if err != nil {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	return ln, fmt.Sprintf("http://127.0.0.1:%d/", ln.Addr().(*net.TCPAddr).Port), nil
+}
+
 func authorize(ctx context.Context, c *connection) error {
-	ri, cfg, err := backend(*c)
+	if !isOAuthProvider(c.Provider) {
+		return errors.New("unknown service")
+	}
+	if strings.TrimSpace(c.App.ID) == "" {
+		return errMissingClient
+	}
+	ln, redirectURL, err := listenLoopback()
 	if err != nil {
 		return err
 	}
+	defer ln.Close()
+
+	cfg, authOpts, err := oauthConfigFor(c.Provider, c.App, redirectURL)
+	if err != nil {
+		return errMissingClient
+	}
+	state, err := randomState()
+	if err != nil {
+		return err
+	}
+	verifier := oauth2.GenerateVerifier()
+	opts := append([]oauth2.AuthCodeOption{}, authOpts...)
+	opts = append(opts, oauth2.S256ChallengeOption(verifier))
+	authURL := cfg.AuthCodeURL(state, opts...)
+
+	type callbackResult struct {
+		code string
+		err  error
+	}
+	ch := make(chan callbackResult, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if errCode := q.Get("error"); errCode != "" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, "<!doctype html><meta charset=utf-8><title>DiskLens</title><p>Sign-in did not complete: %s. You can close this tab.</p>", html.EscapeString(errCode))
+			select {
+			case ch <- callbackResult{err: errors.New(errCode)}:
+			default:
+			}
+			return
+		}
+		gotState := q.Get("state")
+		code := q.Get("code")
+		if gotState == "" || code == "" || subtle.ConstantTimeCompare([]byte(gotState), []byte(state)) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("Invalid OAuth state. Please retry from DiskLens."))
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<!doctype html><meta charset=utf-8><title>DiskLens</title><body style='font-family:-apple-system,system-ui,sans-serif;padding:48px;text-align:center'><h2>Signed in to DiskLens</h2><p>You can close this browser tab and return to DiskLens.</p></body>"))
+		select {
+		case ch <- callbackResult{code: code}:
+		default:
+		}
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Shutdown(context.Background())
+
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	answers := configmap.Simple{"config_is_local": "true", "config_shared_client_id": "true"}
-	result, err := fs.BackendConfig(fs.ConfigOAuthOnly(ctx), "disklens", cfg, ri, answers, fs.ConfigIn{})
+
+	if err := openBrowser(authURL); err != nil {
+		return err
+	}
+
+	var res callbackResult
+	select {
+	case res = <-ch:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if res.err != nil {
+		return res.err
+	}
+	tok, err := cfg.Exchange(ctx, res.code, oauth2.VerifierOption(verifier))
 	if err != nil {
 		return err
 	}
-	if (result != nil && (result.Error != "" || result.Option != nil)) || cfg["token"] == "" {
-		return errors.New("incomplete authorization")
-	}
-	var token oauth2.Token
-	if json.Unmarshal([]byte(cfg["token"]), &token) != nil || token.AccessToken == "" || token.RefreshToken == "" {
+	if tok.AccessToken == "" || tok.RefreshToken == "" {
 		return errors.New("provider did not grant offline access")
 	}
-	c.Token = cfg["token"]
+	raw, err := json.Marshal(tok)
+	if err != nil {
+		return err
+	}
+	c.Token = string(raw)
 	return nil
 }
 
-// Reuse the same backend profile for refresh and for read-only inventory.
-// The credential mapper may be updated when the token is renewed.
-func session(ctx context.Context, c connection) (*http.Client, configmap.Simple, error) {
-	ri, cfg, err := backend(c)
+type trackingTokenSource struct {
+	base oauth2.TokenSource
+	mu   sync.Mutex
+	raw  string
+}
+
+func (t *trackingTokenSource) Token() (*oauth2.Token, error) {
+	tok, err := t.base.Token()
+	if err != nil {
+		return nil, err
+	}
+	if b, merr := json.Marshal(tok); merr == nil {
+		t.mu.Lock()
+		t.raw = string(b)
+		t.mu.Unlock()
+	}
+	return tok, nil
+}
+
+func (t *trackingTokenSource) current() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.raw
+}
+
+func session(ctx context.Context, c connection) (*http.Client, func() string, error) {
+	if c.Provider == "s3" {
+		return &http.Client{
+			Timeout:       time.Minute,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}, func() string { return "" }, nil
+	}
+	cfg, _, err := oauthConfigFor(c.Provider, c.App, "http://127.0.0.1:53682/")
 	if err != nil {
 		return nil, nil, err
 	}
-	step := fs.ConfigIn{}
-	for range 8 {
-		out, err := ri.Config(ctx, "disklens", cfg, step)
-		if err != nil {
-			return nil, nil, err
-		}
-		if out == nil {
-			break
-		}
-		if opt, ok := out.OAuth.(*oauthutil.Options); ok {
-			client, _, err := oauthutil.NewClient(ctx, "disklens", cfg, opt.OAuth2Config)
-			if err != nil {
-				return nil, nil, err
-			}
-			client.Timeout = time.Minute
-			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-			return client, cfg, nil
-		}
-		step = fs.ConfigIn{State: out.State, Result: out.Result}
-		if out.Option != nil {
-			if out.Option.Name != "config_shared_client_id" {
-				break
-			}
-			step.Result = "true"
-		}
+	var tok oauth2.Token
+	if err := json.Unmarshal([]byte(c.Token), &tok); err != nil {
+		return nil, nil, errors.New("missing OAuth token")
 	}
-	return nil, nil, errors.New("missing OAuth configuration")
+	ts := &trackingTokenSource{
+		base: cfg.TokenSource(ctx, &tok),
+		raw:  c.Token,
+	}
+	client := &http.Client{
+		Timeout: time.Minute,
+		Transport: &oauth2.Transport{
+			Base:   http.DefaultTransport,
+			Source: ts,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return client, ts.current, nil
 }
