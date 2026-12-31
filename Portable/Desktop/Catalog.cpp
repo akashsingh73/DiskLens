@@ -170,7 +170,25 @@ class Connection {
             script("migrate_v2");
             query("COMMIT");
         }
+        // Enable FTS5 trigram search when platform SQLite includes FTS5; fall back silently otherwise.
+        try {
+            auto ftsCheck = query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paths'");
+            const bool hadFts = ftsCheck.next();
+            ftsCheck.finish();
+            if (!hadFts) {
+                query("CREATE VIRTUAL TABLE paths USING fts5(path, content=entries, content_rowid=rowid, tokenize='trigram')");
+                query("CREATE TRIGGER IF NOT EXISTS remember_path AFTER INSERT ON entries BEGIN "
+                      "INSERT INTO paths(rowid,path) VALUES(new.rowid,new.path); END");
+                query("CREATE TRIGGER IF NOT EXISTS forget_path AFTER DELETE ON entries BEGIN "
+                      "INSERT INTO paths(paths,rowid,path) VALUES('delete',old.rowid,old.path); END");
+                query("INSERT INTO paths(paths) VALUES('rebuild')");
+            }
+            ftsReady = true;
+        } catch (...) {
+            ftsReady = false;
+        }
     }
+    bool ftsReady = false;
     QList<Source> sources() {
         QList<Source> list;
         auto q =
@@ -284,7 +302,7 @@ QByteArray connector(const QStringList &args, Progress &progress) {
 }
 Source login(Connection &db, const Request &request, Progress &progress) {
     auto provider = request.source.origin;
-    if (provider != "drive" && provider != "onedrive")
+    if (provider != "drive" && provider != "onedrive" && provider != "dropbox")
         throw QString("Unknown provider.");
     QStringList args{"login", provider};
     if (provider == "drive" && !request.archive.isEmpty())
@@ -298,7 +316,9 @@ Source login(Connection &db, const Request &request, Progress &progress) {
         throw QString("The account could not be identified.");
     s.volume = "account:" + provider + ":" + s.key;
     s.origin = "remote:login:" + provider;
-    s.name = (provider == "drive" ? QString("Google Drive") : QString("OneDrive")) + " · " + label;
+    const QString display = provider == "drive" ? QString("Google Drive")
+                                                : (provider == "dropbox" ? QString("Dropbox") : QString("OneDrive"));
+    s.name = display + " · " + label;
     s.path = s.name + ":";
     for (const auto &other : db.sources()) {
         if (s.volume != other.volume)
@@ -952,8 +972,11 @@ void report(Connection &c, const Request &request, Result &out, Progress &progre
                 args << request.folder + "/" << request.folder + "0";
             }
         }
-        order = QStringList{" ORDER BY e.disk DESC,e.rowid", " ORDER BY e.size DESC,e.rowid",
-                            " ORDER BY e.path COLLATE NOCASE,e.rowid", " ORDER BY e.modified DESC,e.rowid"}
+        order = QStringList{" ORDER BY e.disk DESC,e.rowid",
+                            " ORDER BY e.size DESC,e.rowid",
+                            " ORDER BY e.path COLLATE NOCASE,e.rowid",
+                            " ORDER BY e.modified DESC,e.rowid",
+                            " ORDER BY (e.hash IS NULL),e.checked DESC,e.rowid"}
                     .value(request.sort);
         break;
     default: {
@@ -977,12 +1000,36 @@ void report(Connection &c, const Request &request, Result &out, Progress &progre
         order = " ORDER BY e.size DESC,e.hash,e.eid";
     }
     }
+    if (request.page == Page::Files) {
+        if (request.minSize > 0) {
+            scope += " AND e.kind IN (0,2) AND e.size>=?";
+            args << request.minSize;
+        }
+        if (request.minAgeDays > 0) {
+            const qint64 cutoff = QDateTime::currentSecsSinceEpoch() - qint64(request.minAgeDays) * 86400;
+            scope += " AND e.kind IN (0,2) AND e.modified>0 AND e.modified<=?";
+            args << cutoff;
+        }
+        QString cleanExt = request.ext.trimmed().toLower();
+        while (cleanExt.startsWith('*') || cleanExt.startsWith('.'))
+            cleanExt.remove(0, 1);
+        if (!cleanExt.isEmpty()) {
+            const QString suffix = "." + cleanExt;
+            scope += " AND e.kind IN (0,2) AND lower(substr(e.path,-?))=?";
+            args << suffix.size() << suffix;
+        }
+    }
     if (!request.text.isEmpty() && request.page != Page::History && request.page != Page::Overview) {
         for (const auto &word : request.text.simplified().split(' ', Qt::SkipEmptyParts).mid(0, 12)) {
-            scope += request.page == Page::Footprint
-                         ? " AND instr(lower(e.project||' '||e.section||' '||s.name),lower(?))>0"
-                         : " AND instr(lower(e.path||' '||s.name),lower(?))>0";
-            args << word;
+            if (c.ftsReady && request.page != Page::Footprint && word.size() >= 3 && !word.contains('"')) {
+                scope += " AND (e.rowid IN (SELECT rowid FROM paths WHERE paths MATCH ?) OR instr(lower(s.name),lower(?))>0)";
+                args << ("\"" + word + "\"") << word;
+            } else {
+                scope += request.page == Page::Footprint
+                             ? " AND instr(lower(e.project||' '||e.section||' '||s.name),lower(?))>0"
+                             : " AND instr(lower(e.path||' '||s.name),lower(?))>0";
+                args << word;
+            }
         }
     }
     if (request.page == Page::Files) {

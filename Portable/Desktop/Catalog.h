@@ -7,16 +7,20 @@ struct Source {
     QString id, name, place, project, device, volume, base, key, path, origin;
     qint64 capacity = 0, scanned = 0, gaps = 0;
     bool online = false;
-    bool managed() const { return origin == "remote:login:drive" || origin == "remote:login:onedrive"; }
+    bool managed() const {
+        return origin == "remote:login:drive" || origin == "remote:login:onedrive" ||
+               origin == "remote:login:dropbox" || origin == "remote:login:s3";
+    }
     bool remote() const { return origin.startsWith("remote:"); }
 };
 enum class Action { Read, Add, Edit, Index, Scan, Verify, Forget, Export, Import, Login, CSV };
 enum class Page { Overview, Files, Footprint, Duplicates, Protection, History };
 struct Request {
-    QString dbPath, scope, text, archive, folder;
+    QString dbPath, scope, text, archive, folder, ext;
     Action action = Action::Read;
     Page page = Page::Footprint;
-    int offset = 0, sort = 0, verifyMode = 0;
+    int offset = 0, sort = 0, verifyMode = 0, minAgeDays = 0;
+    qint64 minSize = 0;
     Source source;
     std::shared_ptr<QTemporaryDir> stage;
     qint64 started = 0;
