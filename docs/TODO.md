@@ -6,7 +6,8 @@ Follow-up work to verify on machines with Go, Windows/Qt6, and Linux/Qt6 toolcha
 - [x] Install Go on macOS (`go 1.27.5`), verify `cd Cloud && go test -v ./... && go vet ./...` (8/8 passed), and rebuild `build/cloud/darwin-arm64/disklens-cloud`.
 - [x] Build & test standalone `Peer/` (`disklens-peer`): `go test -v -race ./... && go vet ./...` passed, cross-compiled cleanly for macOS arm64, Linux amd64, and Windows amd64.
 - [ ] Run `go test ./...` and rebuild `disklens-cloud` + `disklens-peer` on target Windows and Linux machines (and test live Tailscale pairing between two real devices).
-- [ ] Wire `disklens-cloud delta <id> [--include-shared]` into macOS (`DiskLens/LibraryCloud.swift`) and Qt (`Portable/Desktop/Catalog.cpp`) once parent-ID path resolution for Google `changes.list` is added (OneDrive delta already returns `parentReference.path`).
+- [x] Complete Google `changes.list` parent-ID path resolution and wire `disklens-cloud delta <id> [--include-shared]` into macOS (`DiskLens/LibraryCloud.swift` + `LibraryIndex.swift` + **Edit source** Shared Drives toggle).
+- [ ] Mirror `disklens-cloud delta` wiring into Qt (`Portable/Desktop/Catalog.cpp`).
 - [ ] Add Qt GUI controls for Watch Folder Auto-Sync and `disklens-peer` (CMake build hook is already in `Portable/Desktop/CMakeLists.txt`).
 
 ## 2. Windows machine build & test (`Portable/Desktop/`)
@@ -28,5 +29,5 @@ Follow-up work to verify on machines with Go, Windows/Qt6, and Linux/Qt6 toolcha
 - [ ] Mirror macOS's **Compare** view (Drive A vs. Drive B), rich Inventory filters (`minSize`, `minAgeDays`, `ext`, sort by `Verified`), partial-hash `Verify` pre-filter, optional AES-256-GCM `.disklens` encryption, and **Catalogue maintenance** (`integrity_check` / `VACUUM`) into Qt (`Portable/Desktop/LibraryPane.cpp` / `Catalog.cpp`).
 
 ## 5. Optional CI & release automation
-- [ ] Add a GitHub Actions matrix running `sh test.sh` (macOS), `go test ./...` (`Cloud/`), and Qt6 `ctest` (Windows/Linux).
+- [x] Add a GitHub Actions matrix (`.github/workflows/ci.yml`) running `sh test.sh` (macOS Swift 6), `go test -race` (`Cloud/` & `Peer/`), and Qt6 `ctest` (Windows/Linux).
 - [ ] Publish SHA-256 checksummed `disklens-cloud` binaries on release tags for `DISKLENS_CLOUD_HELPER` builds without Go.

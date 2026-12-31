@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  go-helpers:
+    name: Go Helpers (${{ matrix.dir }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [Cloud, Peer]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache-dependency-path: ${{ matrix.dir }}/go.sum
+      - name: Test with race detector & vet
+        working-directory: ${{ matrix.dir }}
+        run: |
+          go test -v -race ./...
+          go vet ./...
+      - name: Cross-compile helpers
+        working-directory: ${{ matrix.dir }}
+        run: |
+          GOOS=darwin GOARCH=arm64 go build -o /tmp/out-darwin-arm64 .
+          GOOS=linux GOARCH=amd64 go build -o /tmp/out-linux-amd64 .
+          GOOS=windows GOARCH=amd64 go build -o /tmp/out-windows-amd64.exe .
+
+  macos-swift6:
+    name: macOS Swift 6 & Integration Tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache-dependency-path: Cloud/go.sum
+      - name: Build bundled helpers for integration tests
+        run: |
+          mkdir -p build/peer/darwin-arm64 build/cloud/darwin-arm64
+          (cd Peer && go build -o ../build/peer/darwin-arm64/disklens-peer .)
+          (cd Cloud && go build -o ../build/cloud/darwin-arm64/disklens-cloud .)
+      - name: Run Swift 6 compiler & test suite
+        run: bash test.sh
+      - name: Build ad-hoc signed app bundle
+        env:
+          DISKLENS_SIGN_IDENTITY: '-'
+        run: bash build.sh
+
+  qt-desktop:
+    name: Portable Qt (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt6 (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build qt6-base-dev libsqlite3-dev
+      - uses: jurplel/install-qt-action@v4
+        if: runner.os == 'Windows'
+        with:
+          version: '6.8.*'
+          arch: win64_msvc2022_64
+      - name: Configure, build, and test
+        working-directory: Portable/Desktop
+        run: |
+          cmake -B build -G Ninja -DBUILD_TESTING=ON
+          cmake --build build
+          ctest --test-dir build --output-on-failure
