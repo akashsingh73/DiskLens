@@ -229,38 +229,6 @@ func runWithStdin(ctx context.Context, args []string, in io.Reader, out io.Write
 			}
 			return nil
 		}
-		writeDeltaStream := func(mode string, items []item, deleted []string) error {
-			bw := bufio.NewWriterSize(out, 64*1024)
-			emitLine := func(v any) error {
-				raw, merr := json.Marshal(v)
-				if merr != nil {
-					return merr
-				}
-				raw = append(raw, '\n')
-				_, werr := bw.Write(raw)
-				return werr
-			}
-			if err := emitLine(map[string]any{"type": "meta", "mode": mode}); err != nil {
-				return err
-			}
-			count := 0
-			for _, it := range items {
-				if err := emitLine(map[string]any{"type": "item", "item": it}); err != nil {
-					return err
-				}
-				count++
-			}
-			for _, id := range deleted {
-				if err := emitLine(map[string]any{"type": "deleted", "id": id}); err != nil {
-					return err
-				}
-				count++
-			}
-			if err := emitLine(map[string]any{"type": "end", "count": count}); err != nil {
-				return err
-			}
-			return bw.Flush()
-		}
 		if c.Provider == "s3" {
 			if c.S3 == nil {
 				return 4
@@ -327,26 +295,64 @@ func runWithStdin(ctx context.Context, args []string, in io.Reader, out io.Write
 		}
 		var batch deltaBatch
 		var nextToken string
-		if c.Provider == "dropbox" {
-			batch, nextToken, err = dropboxDelta(ctx, client, startDelta, save)
-		} else {
-			batch, nextToken, err = fetchDelta(ctx, client, c.Provider, startDelta, includeShared, save)
-		}
-		if errors.Is(err, errVault) {
-			return 3
-		}
-		if errors.Is(err, errAuth) {
-			return 4
-		}
-		if err != nil {
-			return 5
-		}
 		if streamMode {
-			if writeDeltaStream(batch.Mode, batch.Items, batch.Deleted) != nil {
+			bw := bufio.NewWriterSize(out, 64*1024)
+			emitLine := func(v any) error {
+				raw, merr := json.Marshal(v)
+				if merr != nil {
+					return merr
+				}
+				raw = append(raw, '\n')
+				_, werr := bw.Write(raw)
+				return werr
+			}
+			count := 0
+			onMode := func(mode string) error {
+				return emitLine(map[string]any{"type": "meta", "mode": mode})
+			}
+			onItem := func(it item) error {
+				count++
+				return emitLine(map[string]any{"type": "item", "item": it})
+			}
+			onDeleted := func(id string) error {
+				count++
+				return emitLine(map[string]any{"type": "deleted", "id": id})
+			}
+			if c.Provider == "dropbox" {
+				nextToken, err = dropboxDeltaStream(ctx, client, startDelta, save, onMode, onItem, onDeleted)
+			} else {
+				nextToken, err = fetchDeltaStream(ctx, client, c.Provider, startDelta, includeShared, save, onMode, onItem, onDeleted)
+			}
+			if errors.Is(err, errVault) {
+				return 3
+			}
+			if errors.Is(err, errAuth) {
+				return 4
+			}
+			if err != nil {
 				return 5
 			}
-		} else if json.NewEncoder(out).Encode(batch) != nil {
-			return 5
+			if err := emitLine(map[string]any{"type": "end", "count": count}); err != nil || bw.Flush() != nil {
+				return 5
+			}
+		} else {
+			if c.Provider == "dropbox" {
+				batch, nextToken, err = dropboxDelta(ctx, client, startDelta, save)
+			} else {
+				batch, nextToken, err = fetchDelta(ctx, client, c.Provider, startDelta, includeShared, save)
+			}
+			if errors.Is(err, errVault) {
+				return 3
+			}
+			if errors.Is(err, errAuth) {
+				return 4
+			}
+			if err != nil {
+				return 5
+			}
+			if json.NewEncoder(out).Encode(batch) != nil {
+				return 5
+			}
 		}
 		if cur := tokenNow(); cur != "" {
 			c.Token = cur

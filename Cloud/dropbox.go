@@ -111,9 +111,40 @@ type dropboxListResp struct {
 }
 
 func dropboxDelta(ctx context.Context, c *http.Client, savedCursor string, checkpoint func() error) (deltaBatch, string, error) {
-	batch := deltaBatch{Mode: "delta"}
+	var batch deltaBatch
+	cursor, err := dropboxDeltaStream(ctx, c, savedCursor, checkpoint, func(mode string) error {
+		batch.Mode = mode
+		return nil
+	}, func(it item) error {
+		batch.Items = append(batch.Items, it)
+		return nil
+	}, func(id string) error {
+		batch.Deleted = append(batch.Deleted, id)
+		return nil
+	})
+	if err != nil {
+		return deltaBatch{}, "", err
+	}
+	return batch, cursor, nil
+}
+
+func dropboxDeltaStream(
+	ctx context.Context,
+	c *http.Client,
+	savedCursor string,
+	checkpoint func() error,
+	onMode func(string) error,
+	onItem func(item) error,
+	onDeleted func(string) error,
+) (string, error) {
+	mode := "delta"
 	if savedCursor == "" {
-		batch.Mode = "full"
+		mode = "full"
+	}
+	if onMode != nil {
+		if err := onMode(mode); err != nil {
+			return "", err
+		}
 	}
 	cursor := savedCursor
 	first := true
@@ -130,7 +161,7 @@ func dropboxDelta(ctx context.Context, c *http.Client, savedCursor string, check
 			}, &page)
 		} else {
 			if seen[cursor] {
-				return deltaBatch{}, "", errIncomplete
+				return "", errIncomplete
 			}
 			seen[cursor] = true
 			_, err = dropboxPost(ctx, c, dropboxAPI+"/files/list_folder/continue", map[string]any{
@@ -139,16 +170,16 @@ func dropboxDelta(ctx context.Context, c *http.Client, savedCursor string, check
 		}
 		first = false
 		if e := checkpoint(); e != nil {
-			return deltaBatch{}, "", e
+			return "", e
 		}
 		if errors.Is(err, errDeltaReset) && savedCursor != "" {
-			return dropboxDelta(ctx, c, "", checkpoint)
+			return dropboxDeltaStream(ctx, c, "", checkpoint, onMode, onItem, onDeleted)
 		}
 		if err != nil {
-			return deltaBatch{}, "", err
+			return "", err
 		}
 		if page.Entries == nil || page.Cursor == "" {
-			return deltaBatch{}, "", errIncomplete
+			return "", errIncomplete
 		}
 		for _, ent := range *page.Entries {
 			rel := strings.TrimPrefix(ent.PathDisplay, "/")
@@ -156,10 +187,14 @@ func dropboxDelta(ctx context.Context, c *http.Client, savedCursor string, check
 				rel = strings.TrimPrefix(ent.PathLower, "/")
 			}
 			if ent.Tag == "deleted" {
-				if ent.ID != "" {
-					batch.Deleted = append(batch.Deleted, ent.ID)
-				} else if rel != "" {
-					batch.Deleted = append(batch.Deleted, rel)
+				delID := ent.ID
+				if delID == "" {
+					delID = rel
+				}
+				if delID != "" && onDeleted != nil {
+					if err := onDeleted(delID); err != nil {
+						return "", err
+					}
 				}
 				continue
 			}
@@ -171,26 +206,30 @@ func dropboxDelta(ctx context.Context, c *http.Client, savedCursor string, check
 			if isDir {
 				size = 0
 			} else if size < 0 {
-				return deltaBatch{}, "", errIncomplete
+				return "", errIncomplete
 			}
 			id := ent.ID
 			if id == "" {
 				id = rel
 			}
-			batch.Items = append(batch.Items, item{
-				ID:      id,
-				Path:    rel,
-				ModTime: ent.ServerModified,
-				Size:    size,
-				IsDir:   isDir,
-			})
+			if onItem != nil {
+				if err := onItem(item{
+					ID:      id,
+					Path:    rel,
+					ModTime: ent.ServerModified,
+					Size:    size,
+					IsDir:   isDir,
+				}); err != nil {
+					return "", err
+				}
+			}
 		}
 		cursor = page.Cursor
 		if !page.HasMore {
 			break
 		}
 	}
-	return batch, cursor, nil
+	return cursor, nil
 }
 
 func dropboxList(ctx context.Context, c *http.Client, checkpoint func() error, emit func(item) error) error {

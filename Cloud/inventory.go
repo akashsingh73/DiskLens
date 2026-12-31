@@ -369,27 +369,59 @@ func resolveGooglePath(
 }
 
 func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string, includeShared bool, checkpoint func() error) (deltaBatch, string, error) {
+	var batch deltaBatch
+	next, err := fetchDeltaStream(ctx, c, provider, savedToken, includeShared, checkpoint, func(mode string) error {
+		batch.Mode = mode
+		return nil
+	}, func(it item) error {
+		batch.Items = append(batch.Items, it)
+		return nil
+	}, func(id string) error {
+		batch.Deleted = append(batch.Deleted, id)
+		return nil
+	})
+	if err != nil {
+		return deltaBatch{}, "", err
+	}
+	return batch, next, nil
+}
+
+func fetchDeltaStream(
+	ctx context.Context,
+	c *http.Client,
+	provider, savedToken string,
+	includeShared bool,
+	checkpoint func() error,
+	onMode func(string) error,
+	onItem func(item) error,
+	onDeleted func(string) error,
+) (string, error) {
 	if provider == "drive" {
 		if savedToken == "" {
 			token, err := googleStartToken(ctx, c, includeShared)
 			if err != nil {
-				return deltaBatch{}, "", err
+				return "", err
 			}
-			var items []item
+			if onMode != nil {
+				if err := onMode("full"); err != nil {
+					return "", err
+				}
+			}
 			if err = inventoryWithOptions(ctx, c, provider, includeShared, checkpoint, func(row item) error {
-				items = append(items, row)
+				if onItem != nil {
+					return onItem(row)
+				}
 				return nil
 			}); err != nil {
-				return deltaBatch{}, "", err
+				return "", err
 			}
-			return deltaBatch{Mode: "full", Items: items}, token, nil
+			return token, nil
 		}
-		type rawChange struct {
-			id, name, modTime, parent, driveID string
-			size                               int64
-			isDir                              bool
+		if onMode != nil {
+			if err := onMode("delta"); err != nil {
+				return "", err
+			}
 		}
-		var rawItems []rawChange
 		parentCache := map[string]googleParentInfo{}
 		sharedNames := map[string]string{}
 		if includeShared {
@@ -399,14 +431,18 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 				}
 			}
 		}
-		var batch deltaBatch
-		batch.Mode = "delta"
+		type rawChange struct {
+			id, name, modTime, parent, driveID string
+			size                               int64
+			isDir                              bool
+		}
+		var rawItems []rawChange
 		seen := map[string]bool{}
 		pageToken := savedToken
 		newStart := ""
 		for {
 			if seen[pageToken] {
-				return deltaBatch{}, "", errIncomplete
+				return "", errIncomplete
 			}
 			seen[pageToken] = true
 			var page struct {
@@ -436,27 +472,29 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 			}
 			err := get(ctx, c, google+"/changes?"+params.Encode(), &page)
 			if e := checkpoint(); e != nil {
-				return deltaBatch{}, "", e
+				return "", e
 			}
 			if errors.Is(err, errDeltaReset) && savedToken != "" {
-				return fetchDelta(ctx, c, provider, "", includeShared, checkpoint)
+				return fetchDeltaStream(ctx, c, provider, "", includeShared, checkpoint, onMode, onItem, onDeleted)
 			}
 			if err != nil {
-				return deltaBatch{}, "", err
+				return "", err
 			}
 			if page.Changes == nil {
-				return deltaBatch{}, "", errIncomplete
+				return "", errIncomplete
 			}
 			for _, ch := range *page.Changes {
 				if ch.Removed || ch.File == nil || ch.File.Trashed {
-					if ch.FileID != "" {
-						batch.Deleted = append(batch.Deleted, ch.FileID)
+					if ch.FileID != "" && onDeleted != nil {
+						if err := onDeleted(ch.FileID); err != nil {
+							return "", err
+						}
 					}
 					continue
 				}
 				f := ch.File
 				if f.ID == "" || f.Name == "" || f.MimeType == "" || f.Size < 0 {
-					return deltaBatch{}, "", errIncomplete
+					return "", errIncomplete
 				}
 				isDir := f.MimeType == "application/vnd.google-apps.folder"
 				size := f.Size
@@ -484,19 +522,28 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 			pageToken = page.NextPageToken
 		}
 		if newStart == "" {
-			return deltaBatch{}, "", errIncomplete
+			return "", errIncomplete
 		}
 		for _, r := range rawItems {
 			resolved := resolveGooglePath(ctx, c, r.id, r.name, r.parent, r.driveID, includeShared, parentCache, sharedNames)
-			batch.Items = append(batch.Items, item{r.id, resolved, r.modTime, r.size, r.isDir})
+			if onItem != nil {
+				if err := onItem(item{r.id, resolved, r.modTime, r.size, r.isDir}); err != nil {
+					return "", err
+				}
+			}
 		}
-		return batch, newStart, nil
+		return newStart, nil
 	}
 
 	// OneDrive delta uses @odata.deltaLink stored inside the encrypted connection vault.
-	batch := deltaBatch{Mode: "delta"}
+	mode := "delta"
 	if savedToken == "" {
-		batch.Mode = "full"
+		mode = "full"
+	}
+	if onMode != nil {
+		if err := onMode(mode); err != nil {
+			return "", err
+		}
 	}
 	next := savedToken
 	if next == "" {
@@ -506,7 +553,7 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 	deltaLink := ""
 	for {
 		if !strings.HasPrefix(next, graph+"/") || seen[next] {
-			return deltaBatch{}, "", errIncomplete
+			return "", errIncomplete
 		}
 		seen[next] = true
 		var page struct {
@@ -525,30 +572,34 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 		}
 		err := get(ctx, c, next, &page)
 		if e := checkpoint(); e != nil {
-			return deltaBatch{}, "", e
+			return "", e
 		}
 		if errors.Is(err, errDeltaReset) && savedToken != "" {
-			return fetchDelta(ctx, c, provider, "", includeShared, checkpoint)
+			return fetchDeltaStream(ctx, c, provider, "", includeShared, checkpoint, onMode, onItem, onDeleted)
 		}
 		if err != nil {
-			return deltaBatch{}, "", err
+			return "", err
 		}
 		if page.Value == nil {
-			return deltaBatch{}, "", errIncomplete
+			return "", errIncomplete
 		}
 		for _, f := range *page.Value {
 			if f.ID == "" {
-				return deltaBatch{}, "", errIncomplete
+				return "", errIncomplete
 			}
 			if f.Root != nil {
 				continue
 			}
 			if f.Deleted != nil {
-				batch.Deleted = append(batch.Deleted, f.ID)
+				if onDeleted != nil {
+					if err := onDeleted(f.ID); err != nil {
+						return "", err
+					}
+				}
 				continue
 			}
 			if f.Name == "" || f.Size < 0 {
-				return deltaBatch{}, "", errIncomplete
+				return "", errIncomplete
 			}
 			isDir := f.Folder != nil
 			size := f.Size
@@ -564,7 +615,11 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 					}
 				}
 			}
-			batch.Items = append(batch.Items, item{f.ID, rel, f.LastModifiedDateTime, size, isDir})
+			if onItem != nil {
+				if err := onItem(item{f.ID, rel, f.LastModifiedDateTime, size, isDir}); err != nil {
+					return "", err
+				}
+			}
 		}
 		if page.Delta != "" {
 			deltaLink = page.Delta
@@ -575,9 +630,9 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 		next = page.Next
 	}
 	if deltaLink == "" {
-		return deltaBatch{}, "", errIncomplete
+		return "", errIncomplete
 	}
-	return batch, deltaLink, nil
+	return deltaLink, nil
 }
 func microsoftPage(ctx context.Context, c *http.Client, id, next string, write func(item) error) (string, error) {
 	var page struct {
