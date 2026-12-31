@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  helpers:
+    name: Helper Binaries (${{ matrix.goos }}-${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: darwin, goarch: arm64, ext: '' }
+          - { goos: darwin, goarch: amd64, ext: '' }
+          - { goos: linux, goarch: amd64, ext: '' }
+          - { goos: windows, goarch: amd64, ext: '.exe' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: false
+      - name: Build disklens-cloud & disklens-peer
+        run: |
+          mkdir -p dist
+          (cd Cloud && GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath -ldflags="-s -w" -o ../dist/disklens-cloud-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }} .)
+          (cd Peer && GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath -ldflags="-s -w" -o ../dist/disklens-peer-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }} .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helpers-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+
+  macos-app:
+    name: macOS App Bundle
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: false
+      - name: Build ad-hoc signed app archive
+        env:
+          DISKLENS_SIGN_IDENTITY: '-'
+        run: |
+          mkdir -p build/cloud/darwin-arm64 build/peer/darwin-arm64 dist
+          (cd Cloud && go build -trimpath -ldflags="-s -w" -o ../build/cloud/darwin-arm64/disklens-cloud .)
+          (cd Peer && go build -trimpath -ldflags="-s -w" -o ../build/peer/darwin-arm64/disklens-peer .)
+          bash build.sh
+          ditto -c -k --keepParent build/DiskLens.app dist/DiskLens-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-app
+          path: dist/DiskLens-macos-arm64.zip
+
+  publish:
+    name: Checksum & Publish Release
+    needs: [helpers, macos-app]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          generate_release_notes: true
+          files: artifacts/*

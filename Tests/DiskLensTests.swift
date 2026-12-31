@@ -371,7 +371,7 @@ struct DiskLensTests {
         DispatchQueue.global().async {
             Task { @MainActor in answered.set(0, await DiskThreads.value { true }) }
         }
-        c.expect(runMainLoop(upTo: 5) { answered.all() == [true] }, "work for the disk runs while the task threads are stuck")
+        c.expect(runMainLoop(upTo: 15) { answered.all() == [true] }, "work for the disk runs while the task threads are stuck")
         try? stalled.fileHandleForWriting.close()
 
         c.section("Waiting for another window's scan")

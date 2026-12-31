@@ -38,8 +38,9 @@ at the top left while you work.
    logical sizes. Expand a group to assign a shared project name across folders.
 3. Choose **Add Cloud** to connect **Google Drive**, **OneDrive**, **Dropbox** (with your own free
    OAuth client — zero embedded rclone), or any **S3-compatible** bucket (**AWS S3**, **Cloudflare
-   R2**, **Backblaze B2**, **Wasabi**, **MinIO**) using read-only keys. Synced folders and optional
-   external `rclone` CLI remotes remain supported under *Synced folders and existing connections*.
+   R2**, **Backblaze B2**, **Wasabi**, **MinIO**) using read-only keys (see the
+   [OAuth & S3 setup guide](docs/oauth-setup.md)). Synced folders and optional external `rclone` CLI
+   remotes remain supported under *Synced folders and existing connections*.
 4. Open **Inventory** to search offline with filters (**Min size**, **Age**, **Extension** including
    `*.raw`, and **Verified** sort order), click a filename for exact bytes, or **Export CSV** to save
    every matching row (overwriting cleanly when confirmed).
@@ -69,6 +70,8 @@ for pending Windows, Linux, and Go verification items.
 ![Library Overview showing saved drives, cloud accounts, and combined totals](docs/library-overview.jpg)
 
 ![Multi-drive Compare showing 3 drives side by side with missing and differing files](docs/library-compare.jpg)
+
+![Peers and Sync showing Watch Folder Auto-Sync, Tailscale discovery, and live remote shares](docs/library-peers.jpg)
 
 ## Install
 
