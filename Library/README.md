@@ -17,6 +17,7 @@ later. File contents are not copied. A rescan updates the existing source and re
 | --- | --- |
 | Find a file across drives | Type in the search field on Overview or choose **Inventory**. Your last saved listings remain available offline. |
 | Compare drives for missing files | Choose **Compare** and toggle 2 or more drives (works offline) to see unique, partial, changed, and matching paths. |
+| Sync computers or scan remotely | Open **Peers** for Watch Folder Auto-Sync or paired Tailscale/LAN mTLS snapshot sync and live read-only **Scan Live**. |
 | Inspect disk space now | Choose a **Quick scan** target, drop a folder on DiskLens or choose **Scan Now** on a connected source. |
 | Return to saved files | Choose **View Inventory** in Scanner. If the scan is inside a saved source, this opens the matching folder. |
 | Inspect a subfolder | Browse to the folder in a connected source’s inventory and choose **Scan Folder**. |
@@ -169,6 +170,9 @@ when exporting to wrap the snapshot in **AES-256-GCM** (`DISKLENS-ENC-1`, PBKDF2
 200,000 iterations, 512 MB limit); importing prompts to unlock it. Windows and Linux currently import
 plaintext snapshots and reject encrypted ones with a clear message. Only import inventories from a
 trusted source.
+See [Peer/README.md](../Peer/README.md) for headless Linux/NAS setup (`disklens-peer serve`), pairing
+codes, and mutual TLS security details.
+
 For a full local catalogue backup, quit every DiskLens instance and copy the entire Library
 directory, including any SQLite sidecar files, to private storage. Restore it with the app closed
 on the same platform. Exchange inventories between platforms instead of sharing a live database.

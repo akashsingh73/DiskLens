@@ -49,7 +49,16 @@ at the top left while you work.
    head/middle/tail sampling before full SHA-256 on large files, **All unchecked files**, or **Recheck
    every file**). **Duplicates** shows matching contents, and **Protection** highlights files without
    a confirmed second disk.
-7. Use **More → Catalogue maintenance…** to inspect database and WAL sizes, check SQLite and FTS5
+7. Open **Peers** to sync across multiple computers:
+   - **Watch Folder Auto-Sync:** pick a folder synced by Syncthing, iCloud Drive, Tailscale Drive, or SMB
+     to auto-export local `.disklens` snapshots and auto-import newer snapshots from other machines.
+   - **Tailnet & Paired Computers:** auto-discovers Tailscale peers via `tailscale status --json` (or
+     pair manually over LAN/WireGuard) using a single-use code that pins mutual TLS 1.3 fingerprints.
+     Pull `.disklens` snapshots straight into Library or click **Scan Live** to stream a read-only
+     remote scan into the native Scanner UI (Treemap, Chart, Details, File Types, Top Files, Ages).
+   - **Share This Mac (Read-Only):** off by default; only explicitly added folders are exposed, and
+     remote peers can never delete or modify files.
+8. Use **More → Catalogue maintenance…** to inspect database and WAL sizes, check SQLite and FTS5
    search-index integrity, and compact with **VACUUM**.
 
 See the [Library guide](Library/README.md) for account setup, coverage limits, encrypted `.disklens`
@@ -355,6 +364,8 @@ A few rules keep DiskLens stable; please keep to them:
 | `DiskLens/ScanEngine.swift`, `Scanner.swift` | The scanner: reads the folder itself, then the folders in it in parallel with `fts` |
 | `DiskLens/Library*.swift`, `Library/*.sql` | Persistent drive and cloud inventories, shared SQL (schema `v2`, reports, migration), search, checksums, multi-drive Compare, encrypted snapshots and maintenance |
 | `Cloud/` | Optional Go OAuth metadata connector (`login`, `list`, `delta`, `forget`) for Google Drive and OneDrive |
+| `Peer/` | Standalone pure-Go mTLS 1.3 helper (`disklens-peer`) for Tailscale/LAN snapshot sync, headless NAS sharing, and live read-only remote Scanner |
+| `DiskLens/PeerSync.swift` | Watch Folder Auto-Sync, `disklens-peer` client/server wrapper, and remote `ScanResult` adapter |
 | `docs/TODO.md` | Pending verification and parity checklist for Windows, Linux, Go, and optional CI |
 | `docs/*.jpg` | README screenshots of Treemap, Chart, Library Overview, Footprint, and multi-drive Compare |
 | `DiskLens/Node.swift`, `ScanTypes.swift` | The folder tree and scan statistics |

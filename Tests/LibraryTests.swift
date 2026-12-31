@@ -617,6 +617,132 @@ extension DiskLensTests {
             let pastEnd = try store.compare(.init(page: .compare, compareSources: [srcA.id, srcB.id], offset: 9_999))
             c.expect(pastEnd.rows.isEmpty && !pastEnd.more && pastEnd.totalMatches > 0, "compare handles out-of-range offset cleanly")
 
+            c.section("Phase 1: Watch Folder Auto-Sync (.disklens export/import and cross-OS disk warning)")
+            let watchDir = base.appendingPathComponent("WatchSync")
+            try fm.createDirectory(at: watchDir, withIntermediateDirectories: true)
+            let syncExport = try LibraryWatchSync.sync(store: store, folder: watchDir, exportLocal: true)
+            c.expect(syncExport.exported >= 1, "watch sync exports local indexed sources")
+            // Second independent computer syncs the same folder.
+            let peerStoreB = LibraryStore(url: base.appendingPathComponent("peerB-lib/catalogue.sqlite"))
+            let syncImport = try LibraryWatchSync.sync(store: peerStoreB, folder: watchDir, exportLocal: false)
+            c.equal(syncImport.imported, syncExport.exported, "second computer imports all exported snapshots")
+            let syncRepeat = try LibraryWatchSync.sync(store: peerStoreB, folder: watchDir, exportLocal: false)
+            c.equal(syncRepeat.imported, 0, "unchanged snapshots are not re-imported")
+            // Encrypted snapshot in watch folder is skipped without passphrase, imported with passphrase.
+            let encWatchFile = watchDir.appendingPathComponent("encrypted-peer.disklens")
+            try store.export(srcA, to: encWatchFile, passphrase: "watch-secret", progress: ScanProgress())
+            let peerStoreC = LibraryStore(url: base.appendingPathComponent("peerC-lib/catalogue.sqlite"))
+            let skipEnc = try LibraryWatchSync.sync(store: peerStoreC, folder: watchDir, exportLocal: false)
+            c.equal(skipEnc.encryptedSkipped, 1, "encrypted snapshot skipped when no passphrase provided")
+            let encOnlyDir = base.appendingPathComponent("WatchEncOnly")
+            try fm.createDirectory(at: encOnlyDir, withIntermediateDirectories: true)
+            try fm.copyItem(at: encWatchFile, to: encOnlyDir.appendingPathComponent("enc.disklens"))
+            let peerStoreD = LibraryStore(url: base.appendingPathComponent("peerD-lib/catalogue.sqlite"))
+            let importedEnc = try LibraryWatchSync.sync(
+                store: peerStoreD, folder: encOnlyDir, exportLocal: false, passphrase: "watch-secret")
+            c.equal(importedEnc.imported, 1, "encrypted snapshot imported with matching passphrase")
+
+            // Phases 2 & 3: Real multi-process virtual two-peer mTLS integration via disklens-peer binary.
+            let peerBinary = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("build/peer/darwin-arm64/disklens-peer")
+            if fm.isExecutableFile(atPath: peerBinary.path) {
+                c.section("Phases 2 & 3: Live two-process mTLS peer sync and remote Scanner")
+                let serverDir = base.appendingPathComponent("peer-server-data")
+                let clientDir = base.appendingPathComponent("peer-client-data")
+                let remoteShare = base.appendingPathComponent("RemoteShare")
+                let remoteSnaps = base.appendingPathComponent("RemoteSnaps")
+                try fm.createDirectory(at: remoteShare.appendingPathComponent("Media"), withIntermediateDirectories: true)
+                try fm.createDirectory(at: remoteSnaps, withIntermediateDirectories: true)
+                let origMedia = remoteShare.appendingPathComponent("Media/clip.mp4")
+                try Data(repeating: 0x55, count: 16_384).write(to: origMedia)
+                try fm.linkItem(at: origMedia, to: remoteShare.appendingPathComponent("Media/clip-link.mp4"))
+                try Data("readme".utf8).write(to: remoteShare.appendingPathComponent("info.txt"))
+                try fm.createSymbolicLink(atPath: remoteShare.appendingPathComponent("sym").path, withDestinationPath: "/etc")
+                try store.export(srcA, to: remoteSnaps.appendingPathComponent("drive-a.disklens"), progress: ScanProgress())
+                _ = try PeerHelper.initIdentity(dataDir: serverDir.path, helper: peerBinary)
+                _ = try PeerHelper.initIdentity(dataDir: clientDir.path, helper: peerBinary)
+                let addedShare = try PeerHelper.addShare(
+                    name: "Remote Lab", path: remoteShare.path, dataDir: serverDir.path, helper: peerBinary)
+                let codeInfo = try PeerHelper.createPairCode(dataDir: serverDir.path, helper: peerBinary)
+
+                // Pick a free loopback port.
+                let sock = socket(AF_INET, SOCK_STREAM, 0)
+                var sin = sockaddr_in()
+                sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                sin.sin_family = sa_family_t(AF_INET)
+                sin.sin_addr.s_addr = inet_addr("127.0.0.1")
+                sin.sin_port = 0
+                let bindOK = withUnsafePointer(to: &sin) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                    }
+                }
+                var actualLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                _ = withUnsafeMutablePointer(to: &sin) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        getsockname(sock, $0, &actualLen)
+                    }
+                }
+                let port = Int(UInt16(bigEndian: sin.sin_port))
+                close(sock)
+                c.expect(bindOK && port > 0, "allocated free loopback port for virtual peer")
+
+                let serverProc = Process()
+                serverProc.executableURL = peerBinary
+                serverProc.arguments = [
+                    "--data-dir", serverDir.path,
+                    "serve", "--listen", "127.0.0.1:\(port)",
+                    "--snapshot-dir", remoteSnaps.path,
+                ]
+                serverProc.standardOutput = FileHandle.nullDevice
+                serverProc.standardError = FileHandle.nullDevice
+                try serverProc.run()
+                defer {
+                    serverProc.terminate()
+                    serverProc.waitUntilExit()
+                }
+                Thread.sleep(forTimeInterval: 0.35)
+
+                let addr = "127.0.0.1:\(port)"
+                let paired = try PeerHelper.pair(
+                    address: addr, code: codeInfo.code, name: "Virtual Lab",
+                    dataDir: clientDir.path, helper: peerBinary)
+                c.equal(paired.name, "Virtual Lab", "paired over mTLS with one-time code")
+
+                let remoteList = try PeerHelper.remoteSources(
+                    peer: paired.id, dataDir: clientDir.path, helper: peerBinary)
+                c.equal(remoteList.count, 2, "remote peer exposes 1 share and 1 snapshot")
+
+                // Pull snapshot over mTLS + gzip and import into a fresh LibraryStore.
+                let pulledDir = base.appendingPathComponent("PulledSnaps")
+                try fm.createDirectory(at: pulledDir, withIntermediateDirectories: true)
+                let pulled = try PeerHelper.pullSnapshots(
+                    peer: paired.id, into: pulledDir, dataDir: clientDir.path, helper: peerBinary)
+                c.equal(pulled.count, 1, "pulled snapshot over mTLS+gzip")
+                let pullLib = LibraryStore(url: base.appendingPathComponent("pulled-lib/catalogue.sqlite"))
+                try pullLib.importIndex(pulled[0], progress: ScanProgress())
+                c.equal(try pullLib.snapshot().sources.count, 1, "pulled snapshot imported directly into Library")
+
+                // Stream live read-only remote scan into native ScanResult!
+                let liveReport = try PeerHelper.streamScan(
+                    peer: paired.id, shareID: addedShare.id, top: 20, progress: ScanProgress(),
+                    dataDir: clientDir.path, helper: peerBinary)
+                let liveResult = liveReport.toScanResult(peer: paired)
+                c.expect(liveResult.isRemote, "remote scan marked strictly read-only")
+                c.equal(liveResult.root.fileCount, 3, "remote scan found 3 files and skipped symlink")
+                c.equal(liveResult.hardLinkDuplicates, 1, "remote scan counted hard link once")
+                c.equal(liveResult.extensions["mp4"]?.count, 1, "remote mp4 extension deduplicated")
+                c.equal(liveResult.extensions["txt"]?.count, 1, "remote txt extension tallied")
+                c.expect(liveResult.topFiles.first?.path.contains("clip") == true, "top file mapped with peer prefix")
+
+                // Unpair immediately revokes remote access.
+                try PeerHelper.unpair(id: paired.id, dataDir: clientDir.path, helper: peerBinary)
+                do {
+                    _ = try PeerHelper.remoteSources(peer: paired.id, dataDir: clientDir.path, helper: peerBinary)
+                    c.fail("unpaired peer still allowed access")
+                } catch is LibraryError { c.pass() }
+            }
+
         } catch { c.fail("Library: \(error.localizedDescription) \(error)") }
     }
 }

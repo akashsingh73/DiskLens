@@ -2,13 +2,12 @@
 
 Follow-up work to verify on machines with Go, Windows/Qt6, and Linux/Qt6 toolchains (and optional CI later).
 
-## 1. Go cloud connector (`Cloud/`)
-- [ ] Run `cd Cloud && go test ./...` to verify:
-  - `TestVaultRollbackAndForgetJoin` (keyring rollback on failed save + joined error on forget)
-  - `TestClassifyAuthError` (exit code `8` for blocked/denied/expired OAuth clients)
-  - `TestGoogleSharedDrivesAndDelta` (Shared Drives traversal + HTTP `410` reset fallback)
-- [ ] Rebuild `disklens-cloud` for macOS (`arm64` / `x86_64`), Windows, and Linux so packaged builds include the new fixes instead of an older prebuilt binary.
+## 1. Go connectors (`Cloud/` & `Peer/`)
+- [x] Install Go on macOS (`go 1.27.5`), verify `cd Cloud && go test -v ./... && go vet ./...` (8/8 passed), and rebuild `build/cloud/darwin-arm64/disklens-cloud`.
+- [x] Build & test standalone `Peer/` (`disklens-peer`): `go test -v -race ./... && go vet ./...` passed, cross-compiled cleanly for macOS arm64, Linux amd64, and Windows amd64.
+- [ ] Run `go test ./...` and rebuild `disklens-cloud` + `disklens-peer` on target Windows and Linux machines (and test live Tailscale pairing between two real devices).
 - [ ] Wire `disklens-cloud delta <id> [--include-shared]` into macOS (`DiskLens/LibraryCloud.swift`) and Qt (`Portable/Desktop/Catalog.cpp`) once parent-ID path resolution for Google `changes.list` is added (OneDrive delta already returns `parentReference.path`).
+- [ ] Add Qt GUI controls for Watch Folder Auto-Sync and `disklens-peer` (CMake build hook is already in `Portable/Desktop/CMakeLists.txt`).
 
 ## 2. Windows machine build & test (`Portable/Desktop/`)
 - [ ] Build with `Portable/build-windows.ps1` (Qt 6.4+ with `Widgets` and `Sql`).
