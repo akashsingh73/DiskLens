@@ -143,11 +143,20 @@ func main() {
 		}
 		outJSON(items)
 	case "pull":
-		if len(args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: disklens-peer pull <peer> <out-dir>")
+		includeLive := false
+		rest := make([]string, 0, len(args)-1)
+		for _, a := range args[1:] {
+			if a == "--include-live" {
+				includeLive = true
+			} else {
+				rest = append(rest, a)
+			}
+		}
+		if len(rest) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: disklens-peer pull <peer> <out-dir> [--include-live]")
 			os.Exit(2)
 		}
-		files, err := pullSnapshots(ctx, store, args[1], args[2])
+		files, err := pullSnapshotsWithOptions(ctx, store, rest[0], rest[1], includeLive)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

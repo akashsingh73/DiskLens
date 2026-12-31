@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -180,12 +183,19 @@ func TestVirtualTwoPeerEndToEnd(t *testing.T) {
 	if err := streamRemoteScan(ctx, storeB, peer.ID, sh.ID, 50, &scanOut); err != nil {
 		t.Fatalf("streamRemoteScan failed: %v", err)
 	}
+	rawScan := scanOut.Bytes()
 	var report *scanReport
-	sc := bufio.NewScanner(&scanOut)
+	var sawFolder bool
+	sc := bufio.NewScanner(bytes.NewReader(rawScan))
 	for sc.Scan() {
 		var ev scanEvent
 		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
 			t.Fatalf("invalid NDJSON line %q: %v", sc.Text(), err)
+		}
+		if ev.Type == "folder" && ev.Folder != nil {
+			if ev.Folder.Path == "Photos" || ev.Folder.Path == "Photos/2026" {
+				sawFolder = true
+			}
 		}
 		if ev.Type == "result" {
 			report = ev.Result
@@ -221,7 +231,78 @@ func TestVirtualTwoPeerEndToEnd(t *testing.T) {
 	if _, err := os.Stat(storeA.path("pair.json")); !os.IsNotExist(err) {
 		t.Fatal("pair.json should be deleted after exhausting attempts")
 	}
-	if strings.Contains(scanOut.String(), "passwd") {
+	if strings.Contains(string(rawScan), "passwd") {
 		t.Fatal("symlink target leaked into scan output")
+	}
+
+	// 9. Incremental folder events were streamed during /v1/scan.
+	if !sawFolder {
+		t.Fatal("expected incremental folder events during /v1/scan")
+	}
+
+	// 10. Symlink placed inside snapshotDir must NOT be served by /v1/snapshots/.
+	evilLink := filepath.Join(snapDir, "evil.disklens")
+	if err := os.Symlink("/etc/hosts", evilLink); err == nil {
+		evilID := shareIDForPath("snap:evil.disklens")
+		evilResp, err := pClient.Get("https://" + addr + "/v1/snapshots/" + evilID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evilResp.Body.Close()
+		if evilResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for symlinked snapshot, got %d", evilResp.StatusCode)
+		}
+	}
+
+	// 11. On-demand live share snapshot (v1 .disklens) streams valid JSONL + SHA-256 footer.
+	liveDir := t.TempDir()
+	liveFiles, err := pullSnapshotsWithOptions(ctx, storeB, peer.ID, liveDir, true)
+	if err != nil || len(liveFiles) != 2 {
+		t.Fatalf("expected 2 files (1 static + 1 live share snapshot), got %v err=%v", liveFiles, err)
+	}
+	var livePath string
+	for _, p := range liveFiles {
+		if strings.Contains(filepath.Base(p), "-live-") {
+			livePath = p
+		}
+	}
+	if livePath == "" {
+		t.Fatalf("missing live share snapshot in %v", liveFiles)
+	}
+	rawLive, err := os.ReadFile(livePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(rawLive), "\n"), "\n")
+	if len(lines) < 4 {
+		t.Fatalf("unexpected live snapshot line count %d: %s", len(lines), string(rawLive))
+	}
+	var hdr archiveHeader
+	if err := json.Unmarshal([]byte(lines[0]), &hdr); err != nil || hdr.Format != 1 || hdr.ID == "" {
+		t.Fatalf("invalid archive header: %s err=%v", lines[0], err)
+	}
+	h := sha256.New()
+	for _, ln := range lines[:len(lines)-1] {
+		h.Write([]byte(ln + "\n"))
+	}
+	expectedFooter := fmt.Sprintf("END %d %s", len(lines)-2, base64.StdEncoding.EncodeToString(h.Sum(nil)))
+	if lines[len(lines)-1] != expectedFooter {
+		t.Fatalf("live snapshot checksum footer mismatch: got %q want %q", lines[len(lines)-1], expectedFooter)
+	}
+}
+
+func TestEnsurePortIPv6AndHost(t *testing.T) {
+	cases := map[string]string{
+		"100.64.0.2":          "100.64.0.2:47821",
+		"100.64.0.2:5000":     "100.64.0.2:5000",
+		"lenovo.tail.ts.net":  "lenovo.tail.ts.net:47821",
+		"fd7a:115c::1":        "[fd7a:115c::1]:47821",
+		"[fd7a:115c::1]":      "[fd7a:115c::1]:47821",
+		"[fd7a:115c::1]:9999": "[fd7a:115c::1]:9999",
+	}
+	for in, want := range cases {
+		if got := ensurePort(in); got != want {
+			t.Fatalf("ensurePort(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

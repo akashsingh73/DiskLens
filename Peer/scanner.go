@@ -68,13 +68,31 @@ type scanReport struct {
 	SymlinksSkipped int                 `json:"symlinks_skipped"`
 }
 
+type scanFolderUpdate struct {
+	Path         string `json:"path"`
+	Name         string `json:"name"`
+	Size         int64  `json:"size"`
+	Allocated    int64  `json:"allocated"`
+	Files        int    `json:"files"`
+	Folders      int    `json:"folders"`
+	OwnSize      int64  `json:"own_size"`
+	OwnAllocated int64  `json:"own_allocated"`
+	OwnFiles     int    `json:"own_files"`
+	Newest       int64  `json:"newest"`
+	OwnNewest    int64  `json:"own_newest"`
+	Hidden       bool   `json:"hidden,omitempty"`
+	Unreadable   bool   `json:"unreadable,omitempty"`
+}
+
 type scanEvent struct {
-	Type    string      `json:"type"`
-	Files   int         `json:"files,omitempty"`
-	Folders int         `json:"folders,omitempty"`
-	Bytes   int64       `json:"bytes,omitempty"`
-	Path    string      `json:"path,omitempty"`
-	Result  *scanReport `json:"result,omitempty"`
+	Type    string            `json:"type"`
+	Files   int               `json:"files,omitempty"`
+	Folders int               `json:"folders,omitempty"`
+	Bytes   int64             `json:"bytes,omitempty"`
+	Path    string            `json:"path,omitempty"`
+	Folder  *scanFolderUpdate `json:"folder,omitempty"`
+	Result  *scanReport       `json:"result,omitempty"`
+	Error   string            `json:"error,omitempty"`
 }
 
 type topFileHeap []topFile
@@ -97,6 +115,10 @@ func (h *topFileHeap) Pop() any {
 }
 
 func runReadOnlyScan(ctx context.Context, sh shareEntry, topLimit int, onProgress func(files, folders int, bytes int64, cur string)) (*scanReport, error) {
+	return runReadOnlyScanStreaming(ctx, sh, topLimit, onProgress, nil)
+}
+
+func runReadOnlyScanStreaming(ctx context.Context, sh shareEntry, topLimit int, onProgress func(files, folders int, bytes int64, cur string), onFolder func(scanFolderUpdate)) (*scanReport, error) {
 	if topLimit <= 0 {
 		topLimit = 100
 	}
@@ -130,8 +152,8 @@ func runReadOnlyScan(ctx context.Context, sh shareEntry, topLimit int, onProgres
 		}
 	}
 
-	var walk func(full, rel, name string) (*scanNode, error)
-	walk = func(full, rel, name string) (*scanNode, error) {
+	var walk func(full, rel, name string, depth int) (*scanNode, error)
+	walk = func(full, rel, name string, depth int) (*scanNode, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -171,7 +193,7 @@ func runReadOnlyScan(ctx context.Context, sh shareEntry, topLimit int, onProgres
 						continue
 					}
 				}
-				childNode, err := walk(childFull, childRel, childName)
+				childNode, err := walk(childFull, childRel, childName, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -250,6 +272,23 @@ func runReadOnlyScan(ctx context.Context, sh shareEntry, topLimit int, onProgres
 			}
 			return node.Children[i].Name < node.Children[j].Name
 		})
+		if onFolder != nil && depth >= 1 && depth <= 2 {
+			onFolder(scanFolderUpdate{
+				Path:         rel,
+				Name:         name,
+				Size:         node.Size,
+				Allocated:    node.Allocated,
+				Files:        node.Files,
+				Folders:      node.Folders,
+				OwnSize:      node.OwnSize,
+				OwnAllocated: node.OwnAllocated,
+				OwnFiles:     node.OwnFiles,
+				Newest:       node.Newest,
+				OwnNewest:    node.OwnNewest,
+				Hidden:       node.Hidden,
+				Unreadable:   node.Unreadable,
+			})
+		}
 		return node, nil
 	}
 
@@ -257,7 +296,7 @@ func runReadOnlyScan(ctx context.Context, sh shareEntry, topLimit int, onProgres
 	if label == "" {
 		label = filepath.Base(root)
 	}
-	rootNode, err := walk(root, "", label)
+	rootNode, err := walk(root, "", label, 0)
 	if err != nil {
 		return nil, err
 	}
