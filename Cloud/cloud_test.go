@@ -270,6 +270,37 @@ func TestGoogleSharedDrivesAndDelta(t *testing.T) {
 	if err != nil || batch.Mode != "full" || next != "tok2" || len(batch.Items) != 1 {
 		t.Fatalf("expected full reset on 410, got batch=%+v next=%q err=%v", batch, next, err)
 	}
+
+	// Verify Google delta parent-ID path resolution (both in-batch folders and remote parent lookup).
+	drt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/drive/v3/drives"):
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"drives":[{"id":"sd1","name":"Lab"}]}`))}, nil
+		case strings.HasPrefix(r.URL.Path, "/drive/v3/changes"):
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{
+				"newStartPageToken":"tok3",
+				"changes":[
+					{"fileId":"dirB","file":{"id":"dirB","name":"2026","mimeType":"application/vnd.google-apps.folder","parents":["dirA"],"driveId":"sd1"}},
+					{"fileId":"file1","file":{"id":"file1","name":"img.raw","size":"123","mimeType":"image/raw","parents":["dirB"],"driveId":"sd1"}},
+					{"fileId":"gone1","removed":true}
+				]
+			}`))}, nil
+		case r.URL.Path == "/drive/v3/files/dirA":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"id":"dirA","name":"Shots","parents":["sd1"],"driveId":"sd1"}`))}, nil
+		default:
+			return nil, errors.New("unexpected URL: " + r.URL.String())
+		}
+	})
+	dBatch, dNext, err := fetchDelta(ctx, &http.Client{Transport: drt}, "drive", "tok2", true, func() error { return nil })
+	if err != nil || dBatch.Mode != "delta" || dNext != "tok3" {
+		t.Fatalf("delta path resolution failed: batch=%+v next=%q err=%v", dBatch, dNext, err)
+	}
+	if len(dBatch.Items) != 2 || dBatch.Items[1].Path != "Shared Drives/Lab/Shots/2026/img.raw" {
+		t.Fatalf("expected resolved shared-drive path, got %+v", dBatch.Items)
+	}
+	if len(dBatch.Deleted) != 1 || dBatch.Deleted[0] != "gone1" {
+		t.Fatalf("expected deleted ID gone1, got %+v", dBatch.Deleted)
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

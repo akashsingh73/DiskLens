@@ -194,6 +194,7 @@ func inventoryWithOptions(ctx context.Context, c *http.Client, provider string, 
 func googleSharedDrives(ctx context.Context, c *http.Client) ([]folder, error) {
 	var out []folder
 	seen := map[string]bool{}
+	names := map[string]bool{}
 	next := ""
 	for {
 		if seen[next] {
@@ -221,6 +222,10 @@ func googleSharedDrives(ctx context.Context, c *http.Client) ([]folder, error) {
 				return nil, errIncomplete
 			}
 			safe := strings.ReplaceAll(d.Name, "/", "／")
+			if names[safe] {
+				safe += " [" + strings.ReplaceAll(d.ID, "/", "／") + "]"
+			}
+			names[safe] = true
 			out = append(out, folder{id: d.ID, path: "Shared Drives/" + safe + "/"})
 		}
 		if page.NextPageToken == "" {
@@ -286,6 +291,80 @@ func googleStartToken(ctx context.Context, c *http.Client, includeShared bool) (
 	return res.StartPageToken, nil
 }
 
+func sanitizeCloudName(raw string) string {
+	name := strings.ReplaceAll(raw, "/", "／")
+	if name == "." || name == ".." {
+		name = strings.ReplaceAll(name, ".", "．")
+	}
+	return name
+}
+
+type googleParentInfo struct {
+	name    string
+	parent  string
+	driveID string
+}
+
+func resolveGooglePath(
+	ctx context.Context,
+	c *http.Client,
+	id, name, parent, driveID string,
+	includeShared bool,
+	cache map[string]googleParentInfo,
+	sharedNames map[string]string,
+) string {
+	parts := []string{sanitizeCloudName(name)}
+	cur := parent
+	seen := map[string]bool{id: true}
+	for cur != "" && cur != "root" && !seen[cur] {
+		seen[cur] = true
+		if sharedPrefix, ok := sharedNames[cur]; ok {
+			parts = append(parts, strings.TrimSuffix(sharedPrefix, "/"))
+			cur = ""
+			break
+		}
+		meta, ok := cache[cur]
+		if !ok {
+			var fetched struct {
+				ID, Name, DriveID string
+				Parents           []string
+			}
+			params := url.Values{"fields": {"id,name,parents,driveId"}}
+			if includeShared {
+				params.Set("supportsAllDrives", "true")
+			}
+			if err := get(ctx, c, google+"/files/"+url.PathEscape(cur)+"?"+params.Encode(), &fetched); err != nil || fetched.Name == "" {
+				break
+			}
+			nextParent := ""
+			if len(fetched.Parents) > 0 {
+				nextParent = fetched.Parents[0]
+			}
+			meta = googleParentInfo{name: fetched.Name, parent: nextParent, driveID: fetched.DriveID}
+			cache[cur] = meta
+		}
+		parts = append(parts, sanitizeCloudName(meta.name))
+		if driveID == "" {
+			driveID = meta.driveID
+		}
+		cur = meta.parent
+	}
+	// If the root ancestor was a Shared Drive ID that wasn't already added above.
+	if cur != "root" && driveID != "" {
+		if sharedPrefix, ok := sharedNames[driveID]; ok {
+			last := parts[len(parts)-1]
+			trimmed := strings.TrimSuffix(sharedPrefix, "/")
+			if last != trimmed {
+				parts = append(parts, trimmed)
+			}
+		}
+	}
+	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+		parts[i], parts[j] = parts[j], parts[i]
+	}
+	return strings.Join(parts, "/")
+}
+
 func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string, includeShared bool, checkpoint func() error) (deltaBatch, string, error) {
 	if provider == "drive" {
 		if savedToken == "" {
@@ -302,6 +381,21 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 			}
 			return deltaBatch{Mode: "full", Items: items}, token, nil
 		}
+		type rawChange struct {
+			id, name, modTime, parent, driveID string
+			size                               int64
+			isDir                              bool
+		}
+		var rawItems []rawChange
+		parentCache := map[string]googleParentInfo{}
+		sharedNames := map[string]string{}
+		if includeShared {
+			if drives, derr := googleSharedDrives(ctx, c); derr == nil {
+				for _, d := range drives {
+					sharedNames[d.id] = d.path
+				}
+			}
+		}
 		var batch deltaBatch
 		batch.Mode = "delta"
 		seen := map[string]bool{}
@@ -317,9 +411,10 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 					FileID  string
 					Removed bool
 					File    *struct {
-						ID, Name, ModifiedTime, MimeType string
-						Trashed                          bool
-						Size                             int64 `json:"size,string"`
+						ID, Name, ModifiedTime, MimeType, DriveID string
+						Parents                                   []string
+						Trashed                                   bool
+						Size                                      int64 `json:"size,string"`
 					}
 				}
 				NextPageToken     string
@@ -328,7 +423,7 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 			params := url.Values{
 				"pageToken": {pageToken},
 				"pageSize":  {"1000"},
-				"fields":    {"nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,size,modifiedTime,mimeType,trashed))"},
+				"fields":    {"nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,size,modifiedTime,mimeType,trashed,parents,driveId))"},
 			}
 			if includeShared {
 				params.Set("supportsAllDrives", "true")
@@ -340,7 +435,7 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 			if e := checkpoint(); e != nil {
 				return deltaBatch{}, "", e
 			}
-			if errors.Is(err, errDeltaReset) {
+			if errors.Is(err, errDeltaReset) && savedToken != "" {
 				return fetchDelta(ctx, c, provider, "", includeShared, checkpoint)
 			}
 			if err != nil {
@@ -365,7 +460,17 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 				if isDir {
 					size = 0
 				}
-				batch.Items = append(batch.Items, item{f.ID, f.Name, f.ModifiedTime, size, isDir})
+				parent := ""
+				if len(f.Parents) > 0 {
+					parent = f.Parents[0]
+				}
+				if isDir {
+					parentCache[f.ID] = googleParentInfo{name: f.Name, parent: parent, driveID: f.DriveID}
+				}
+				rawItems = append(rawItems, rawChange{
+					id: f.ID, name: f.Name, modTime: f.ModifiedTime,
+					parent: parent, driveID: f.DriveID, size: size, isDir: isDir,
+				})
 			}
 			if page.NewStartPageToken != "" {
 				newStart = page.NewStartPageToken
@@ -377,6 +482,10 @@ func fetchDelta(ctx context.Context, c *http.Client, provider, savedToken string
 		}
 		if newStart == "" {
 			return deltaBatch{}, "", errIncomplete
+		}
+		for _, r := range rawItems {
+			resolved := resolveGooglePath(ctx, c, r.id, r.name, r.parent, r.driveID, includeShared, parentCache, sharedNames)
+			batch.Items = append(batch.Items, item{r.id, resolved, r.modTime, r.size, r.isDir})
 		}
 		return batch, newStart, nil
 	}

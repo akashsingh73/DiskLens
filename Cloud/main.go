@@ -77,6 +77,10 @@ func run(ctx context.Context, args []string, out io.Writer, store vault) int {
 			return 3
 		}
 		includeShared := c.SharedDrives || (len(args) == 3 && args[2] == "--include-shared")
+		startDelta := c.DeltaToken
+		if c.SharedDrives != includeShared {
+			startDelta = ""
+		}
 		client, cfg, err := session(ctx, c)
 		if err != nil {
 			return 4
@@ -97,7 +101,7 @@ func run(ctx context.Context, args []string, out io.Writer, store vault) int {
 		if err != nil || a.ID != key {
 			return 4
 		}
-		batch, nextToken, err := fetchDelta(ctx, client, c.Provider, c.DeltaToken, includeShared, save)
+		batch, nextToken, err := fetchDelta(ctx, client, c.Provider, startDelta, includeShared, save)
 		if errors.Is(err, errVault) {
 			return 3
 		}
@@ -149,10 +153,11 @@ func run(ctx context.Context, args []string, out io.Writer, store vault) int {
 		if err != nil || a.ID != key {
 			return 4
 		}
+		includeShared := c.SharedDrives || (len(args) == 3 && args[2] == "--include-shared")
 		w := bufio.NewWriter(out)
 		w.WriteString("[\n")
 		first := true
-		err = inventory(ctx, client, c.Provider, save, func(row item) error {
+		err = inventoryWithOptions(ctx, client, c.Provider, includeShared, save, func(row item) error {
 			raw, err := json.Marshal(row)
 			if err != nil {
 				return err
