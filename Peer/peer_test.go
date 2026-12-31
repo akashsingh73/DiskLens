@@ -306,3 +306,14 @@ func TestEnsurePortIPv6AndHost(t *testing.T) {
 		}
 	}
 }
+
+func TestServiceTemplates(t *testing.T) {
+	plist := renderLaunchdPlist("/Applications/DiskLens.app/Contents/MacOS/disklens-peer", "/tmp/data & co", ":47821", "/tmp/snaps")
+	if !strings.Contains(plist, "local.disklens.peer") || !strings.Contains(plist, "&amp;") || !strings.Contains(plist, "--snapshot-dir") {
+		t.Fatalf("unexpected launchd plist:\n%s", plist)
+	}
+	unit := renderSystemdUnit("/usr/local/bin/disklens-peer", "/home/user/peer data", ":47821", "")
+	if !strings.Contains(unit, "ExecStart=") || !strings.Contains(unit, `"/home/user/peer data"`) || !strings.Contains(unit, "tailscaled.service") {
+		t.Fatalf("unexpected systemd unit:\n%s", unit)
+	}
+}

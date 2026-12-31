@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -178,6 +179,64 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "service-template":
+		listen, rest := extractFlag(args[1:], "--listen")
+		if listen == "" {
+			listen = defaultListen
+		}
+		snapDir, rest := extractFlag(rest, "--snapshot-dir")
+		format, _ := extractFlag(rest, "--format")
+		exe, _ := os.Executable()
+		if exe == "" {
+			exe = "disklens-peer"
+		}
+		if format == "systemd" {
+			fmt.Print(renderSystemdUnit(exe, dataDir, listen, snapDir))
+		} else {
+			fmt.Print(renderLaunchdPlist(exe, dataDir, listen, snapDir))
+		}
+	case "install-service":
+		listen, rest := extractFlag(args[1:], "--listen")
+		if listen == "" {
+			listen = defaultListen
+		}
+		snapDir, _ := extractFlag(rest, "--snapshot-dir")
+		exe, err := os.Executable()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		target, err := serviceTemplatePath()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		var content string
+		var activate string
+		if strings.HasSuffix(target, ".plist") {
+			content = renderLaunchdPlist(exe, dataDir, listen, snapDir)
+			activate = "launchctl load -w " + target
+		} else {
+			content = renderSystemdUnit(exe, dataDir, listen, snapDir)
+			activate = "systemctl --user daemon-reload && systemctl --user enable --now disklens-peer.service"
+		}
+		if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		outJSON(map[string]string{"path": target, "activate": activate})
+	case "uninstall-service":
+		target, err := serviceTemplatePath()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		_ = os.Remove(target)
+		outJSON(map[string]any{"removed": target})
 	case "serve":
 		rest := args[1:]
 		listen, rest := extractFlag(rest, "--listen")

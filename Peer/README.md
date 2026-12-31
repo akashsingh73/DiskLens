@@ -45,5 +45,16 @@ On another computer, open **DiskLens → Library → Peers**, click **Pair…** 
 | `peers` / `unpair <id>` | List or revoke paired peers |
 | `serve --listen :47821 [--share Name=/path] [--snapshot-dir dir]` | Run read-only mTLS peer server |
 | `sources <peer>` | List shared folders and snapshots on a paired peer |
-| `pull <peer> <out-dir>` | Download gzipped `.disklens` snapshots from a peer |
-| `scan <peer> <share-id> [--top N]` | Stream live NDJSON scan progress and tree result |
+| `pull <peer> <out-dir> [--include-live]` | Download gzipped `.disklens` snapshots (or synthesize from live shares) |
+| `scan <peer> <share-id> [--top N]` | Stream live NDJSON scan progress, folders, and tree result |
+| `service-template [--format launchd\|systemd]` | Print a user-level launchd or systemd unit |
+| `install-service` / `uninstall-service` | Write or remove the user-level LaunchAgent / systemd unit |
+
+### Running as a headless background service
+
+```sh
+# macOS LaunchAgent or Linux systemd user unit (no root required):
+./disklens-peer install-service --snapshot-dir /mnt/archive-snapshots
+```
+
+The command writes the unit file and prints the exact `launchctl` or `systemctl --user` line to enable it. On Windows, register `disklens-peer.exe serve --listen :47821` via Task Scheduler.
