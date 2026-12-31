@@ -61,33 +61,40 @@ complete set of snapshots. **Export CSV** on the parent includes matching files 
 
 ![Multi-drive Compare matrix highlighting missing files and checksum differences](../docs/library-compare.jpg)
 
-## Connect multiple Google Drive and OneDrive accounts
+## Connect Google Drive, OneDrive, Dropbox, and S3-compatible buckets
 
-1. Select **Add Cloud**, then **Google Drive** or **OneDrive**. Finish sign-in in the browser
-   and review the requested permissions. The consent page can identify the built-in connector
-   as rclone. You need no terminal commands or separate rclone installation for these two providers.
-2. DiskLens adds the account to **Sources**, starts the first inventory and shows it on completion.
-   Repeat **Add Cloud** and choose another account. Reauthorizing an existing account keeps its
-   label and inventory history. Use **Edit source** to distinguish similar account names.
+The built-in `disklens-cloud` helper uses **zero embedded rclone** (pure Go + `golang.org/x/oauth2`
+with PKCE `S256` and pure-Go SigV4 for S3). Consent screens show your own app name, not `rclone`.
+
+1. Select **Add Cloud** and choose:
+   - **Google Drive** — bring your own free Google Desktop OAuth client (paste Client ID + Secret or
+     import the downloaded `.json`). Supports My Drive, optional **Google Shared Drives** (in **Edit
+     source**), and incremental `changes.list` delta sync.
+   - **OneDrive** — bring your own Microsoft Entra Application (client) ID (redirect URI
+     `http://127.0.0.1:53682/`, scopes `Files.Read offline_access User.Read`). Uses Graph `/delta`.
+   - **Dropbox** — bring your own Dropbox App key (redirect URI `http://127.0.0.1:53682/`, scopes
+     `files.metadata.read account_info.read`). Uses cursor-based incremental delta sync.
+   - **S3 / R2 / B2 / MinIO** — no OAuth needed. Provide an HTTPS endpoint (blank for AWS S3),
+     region, bucket, optional prefix, and read-only access keys. Virtual folder rows are generated
+     automatically so **Inventory** browses prefixes folder-by-folder.
+2. DiskLens saves custom OAuth clients and account tokens encrypted with AES-256-GCM backed by the
+   OS keyring, and starts the first inventory automatically. Reauthorizing an existing account keeps
+   its label and inventory history. Use **Edit source → Full Resync** if a delta cursor ever needs
+   to be reset.
 3. Select **Inventory** in the Mac sidebar, or choose **All sources** in the Windows/Linux
-   **Inventory** tab, to see all local and cloud items together. Select one source to narrow
-   the results. Use **Refresh Cloud** when you want a new listing.
+   **Inventory** tab, to see all local and cloud items together.
 
-**Google sign-in availability.** OneDrive requires no extra client setup.
-[rclone is retiring the shared Google application ID](https://rclone.org/drive/#making-your-own-client-id),
-so for Google Drive creating your own desktop client is recommended.
-If Google refuses the shared ID (or rejects access with a client/grant error), create a Google Cloud
-project with Drive API enabled, configure the OAuth consent screen and add your accounts as test users
-if appropriate. Create a **Desktop app** OAuth client and download its JSON. Click **Add Cloud →
-Use Google desktop client…** right under Google Drive and select that JSON on your computer. After a
-successful login DiskLens reuses this client for future Google connections. Keep the JSON private.
-Only the client ID and secret are imported. Sign in again if Google expires a testing grant. Company
-or school administrators may restrict access.
+**Google “Testing” mode note.** In Google Cloud Console's **Testing** mode, refresh tokens expire
+after **7 days**. Publish the app (or choose **Internal** on Google Workspace) to keep sign-ins
+persistent. Keep downloaded client JSON files private. Company or school administrators may restrict
+access.
 
-**Coverage and freshness.** Google requests Drive metadata read access. Microsoft requests
-Files.Read and offline access. The connector enumerates My Drive and the account's default
-OneDrive through the [Google Drive metadata API](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list)
-and [Microsoft Graph](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children).
+**Coverage and freshness.** Google requests `drive.metadata.readonly`. Microsoft requests
+`Files.Read offline_access User.Read`. Dropbox requests `files.metadata.read account_info.read`.
+The connector enumerates metadata directly through the [Google Drive API v3](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list),
+[Microsoft Graph](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children),
+[Dropbox API v2](https://www.dropbox.com/developers/documentation/http/documentation#files-list_folder),
+and S3 `ListObjectsV2`.
 It lists names, folders, item IDs, modification times and sizes. It does not mirror files,
 download file bodies, or follow shortcuts. The built-in Go helper also implements a `delta` command
 (Google `changes.list` / Microsoft Graph `/delta` with encrypted change tokens) and optional Google

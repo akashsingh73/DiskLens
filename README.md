@@ -36,9 +36,10 @@ at the top left while you work.
    and a physical disk ID such as `ARCHIVE-01`. Use that ID for every partition on the same device.
 2. Open **Footprint** and switch between projects and sources. Compare allocated space with
    logical sizes. Expand a group to assign a shared project name across folders.
-3. Choose **Add Cloud** and sign in with Google Drive or OneDrive. Repeat for each account.
-   The bundled connector maps the default drive automatically. See the guide if Google requires
-   a separate desktop client. Synced folders and existing rclone remotes are also supported.
+3. Choose **Add Cloud** to connect **Google Drive**, **OneDrive**, **Dropbox** (with your own free
+   OAuth client — zero embedded rclone), or any **S3-compatible** bucket (**AWS S3**, **Cloudflare
+   R2**, **Backblaze B2**, **Wasabi**, **MinIO**) using read-only keys. Synced folders and optional
+   external `rclone` CLI remotes remain supported under *Synced folders and existing connections*.
 4. Open **Inventory** to search offline with filters (**Min size**, **Age**, **Extension** including
    `*.raw`, and **Verified** sort order), click a filename for exact bytes, or **Export CSV** to save
    every matching row (overwriting cleanly when confirmed).
@@ -235,10 +236,12 @@ ad-hoc signature, so use `build.sh` for the copy you keep in Applications.
 ## Privacy
 
 - Local scans and Library search require no DiskLens account or network service. Cloud folder
-  enumeration may contact a sync provider. Sign-in opens your browser and uses the rclone OAuth
-  library. The connector requests metadata from the selected provider. Direct sign-ins are encrypted
-  under `~/Library/Application Support/DiskLens/Connections` using keys stored in Keychain.
-  Sign out before removing the app. Existing external rclone remotes use their own configuration.
+  enumeration may contact a sync provider. Direct sign-in opens your browser using pure-Go OAuth 2.0
+  + PKCE (`golang.org/x/oauth2`, zero embedded rclone) with your own OAuth client, so consent screens
+  show your own app name. S3-compatible buckets use read-only SigV4 keys. Direct credentials and
+  custom OAuth clients are encrypted under `~/Library/Application Support/DiskLens/Connections`
+  using keys stored in Keychain. Sign out before removing the app. Optional external `rclone` CLI
+  remotes use their own configuration.
 - Indexing records metadata. **Verify** explicitly reads accessible local files for SHA-256 checks.
   Previewing or opening a file can also read it.
 - It keeps a small scan history in `~/Library/Application Support/DiskLens`: one total per scan in `history.json`,
