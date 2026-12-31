@@ -60,6 +60,8 @@ final class LibraryModel: ObservableObject {
         case source(LibrarySource, Bool)
         case project(LibraryPart)
         case cloud(LibraryCloud.Accounts)
+        case oauthClient(String)
+        case connectS3
         case verify([LibrarySource])
         case detail(LibraryFile, LibrarySource)
         case export(LibrarySource)
@@ -71,6 +73,8 @@ final class LibraryModel: ObservableObject {
             case .source(let source, _): source.id
             case .project(let part): part.id
             case .cloud: "cloud"
+            case .oauthClient(let p): "oauth-client-" + p
+            case .connectS3: "connect-s3"
             case .verify: "verify"
             case .detail: "detail"
             case .export(let source): "export-" + source.id
@@ -562,21 +566,68 @@ final class LibraryModel: ObservableObject {
             }
         }
     }
+    @Published var cloudClientStatus: [String: LibraryCloud.ClientStatusEntry] = [:]
+
+    func refreshCloudClientStatus() {
+        Task { [weak self] in
+            let status = await DiskThreads.value { LibraryCloud.clientStatus() }
+            guard let self, !self.closed else { return }
+            self.cloudClientStatus = status
+        }
+    }
+
     func chooseGoogleClient() {
         let panel = NSOpenPanel()
         panel.message =
-            "Choose the downloaded Google Desktop app OAuth JSON. DiskLens will reuse it for future Google accounts."
+            "Choose the downloaded Google Desktop app OAuth JSON. DiskLens saves it encrypted and reuses it for future Google accounts."
         panel.prompt = "Sign In"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         login("drive", client: url)
     }
 
+    func saveOAuthClient(_ provider: String, clientID: String, clientSecret: String, tenant: String = "") {
+        perform("Saving OAuth client", changesIndex: false) { _, flag in
+            try LibraryCloud.setClient(provider, clientID: clientID, clientSecret: clientSecret, tenant: tenant, progress: flag)
+        } done: { [self] _ in
+            refreshCloudClientStatus()
+            message = "Saved custom OAuth client in encrypted vault."
+            cloud()
+        }
+    }
+
+    func clearOAuthClient(_ provider: String) {
+        perform("Clearing OAuth client", changesIndex: false) { _, flag in
+            try LibraryCloud.clearClient(provider, progress: flag)
+        } done: { [self] _ in
+            refreshCloudClientStatus()
+            message = "Removed saved OAuth client."
+        }
+    }
+
+    func connectS3(_ creds: LibraryCloud.S3Credentials) {
+        perform("Connecting S3 bucket") { store, flag in
+            let account = try LibraryCloud.loginS3(creds, progress: flag)
+            return try store.mapAccount(account)
+        } done: { [self] source in
+            logical = true
+            show(.files, source: source.id)
+            index([source])
+        }
+    }
+
     func login(_ provider: String, client: URL? = nil) {
-        let name = provider == "drive" ? "Google Drive" : "OneDrive"
+        let name: String
+        switch provider {
+        case "drive": name = "Google Drive"
+        case "onedrive": name = "OneDrive"
+        case "dropbox": name = "Dropbox"
+        default: name = provider
+        }
         perform("Finish signing in to \(name) in your browser") { store, flag in
             let account = try LibraryCloud.login(provider, client: client, progress: flag)
             return try store.mapAccount(account)
         } done: { [self] source in
+            refreshCloudClientStatus()
             logical = true
             show(.files, source: source.id)
             index([source])
@@ -599,8 +650,9 @@ final class LibraryModel: ObservableObject {
 
     func cloud() {
         perform("Finding connected accounts", changesIndex: false) { _, _ in
-            LibraryCloud.discover()
-        } done: { [self] accounts in
+            (LibraryCloud.discover(), LibraryCloud.clientStatus())
+        } done: { [self] accounts, status in
+            cloudClientStatus = status
             sheet = .cloud(accounts)
         }
     }

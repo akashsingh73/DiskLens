@@ -11,8 +11,10 @@ extension Prefs {
 
 extension LibrarySource {
     var managedProvider: String? {
-        guard origin == "remote:login:drive" || origin == "remote:login:onedrive" else { return nil }
-        return String(origin.dropFirst("remote:login:".count))
+        for p in ["drive", "onedrive", "dropbox", "s3"] {
+            if origin == "remote:login:\(p)" { return p }
+        }
+        return nil
     }
 }
 
@@ -24,19 +26,101 @@ struct LibraryCloud {
         return url
     }
 
+    struct ClientStatusEntry: Decodable, Sendable {
+        let configured: Bool
+        let hint: String?
+        let tenant: String?
+    }
+
+    struct S3Credentials: Encodable, Sendable {
+        let endpoint: String
+        let region: String
+        let bucket: String
+        let prefix: String
+        let access_key: String
+        let secret_key: String
+        let session_token: String
+        let path_style: Bool
+    }
+
     struct Account: Decodable, Sendable {
         let id, name, provider: String
 
         func source() throws -> LibrarySource {
-            guard ["drive", "onedrive"].contains(provider), id.count == 64,
+            guard ["drive", "onedrive", "dropbox", "s3"].contains(provider), id.count == 64,
                 id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
                 !name.isEmpty, !name.contains("\0")
             else { throw LibraryError("Unexpected account identity.") }
-            let label = (provider == "drive" ? "Google Drive" : "OneDrive") + " · " + name
+            let display: String
+            switch provider {
+            case "drive": display = "Google Drive"
+            case "onedrive": display = "OneDrive"
+            case "dropbox": display = "Dropbox"
+            default: display = "S3"
+            }
+            let label = display + " · " + name
             return LibrarySource(
                 name: label, volume: "account:" + provider + ":" + id, identity: id,
                 path: label + ":", origin: "remote:login:" + provider)
         }
+    }
+
+    static func clientStatus(helper: URL? = connector) -> [String: ClientStatusEntry] {
+        guard let helper else { return [:] }
+        var data = Data()
+        do {
+            try run(helper, ["client-status"], environment: nil, progress: ScanProgress(), managed: true) {
+                data.append($0)
+            }
+            return (try? JSONDecoder().decode([String: ClientStatusEntry].self, from: data)) ?? [:]
+        } catch {
+            return [:]
+        }
+    }
+
+    static func setClient(
+        _ provider: String, clientID: String, clientSecret: String, tenant: String = "",
+        progress: ScanProgress = ScanProgress(), helper: URL? = connector
+    ) throws {
+        guard let helper else { throw LibraryError("This build is missing the DiskLens cloud connector.") }
+        struct Payload: Encodable {
+            let client_id: String
+            let client_secret: String
+            let tenant: String
+        }
+        let payload = try JSONEncoder().encode(
+            Payload(client_id: clientID, client_secret: clientSecret, tenant: tenant))
+        try run(
+            helper, ["client-set", provider], environment: nil, progress: progress,
+            managed: true, stdin: payload
+        ) { _ in }
+    }
+
+    static func clearClient(
+        _ provider: String, progress: ScanProgress = ScanProgress(), helper: URL? = connector
+    ) throws {
+        guard let helper else { throw LibraryError("This build is missing the DiskLens cloud connector.") }
+        try run(helper, ["client-clear", provider], environment: nil, progress: progress, managed: true) { _ in }
+    }
+
+    static func loginS3(
+        _ creds: S3Credentials, progress: ScanProgress, helper: URL? = connector
+    ) throws -> Account {
+        guard let helper else { throw LibraryError("This build is missing the DiskLens cloud connector.") }
+        let payload = try JSONEncoder().encode(creds)
+        var data = Data()
+        try run(
+            helper, ["login-s3"], environment: nil, progress: progress,
+            managed: true, stdin: payload
+        ) { data.append($0) }
+        let account: Account
+        do {
+            account = try JSONDecoder().decode(Account.self, from: data)
+        } catch {
+            throw LibraryError("The cloud connector returned an unexpected bucket response.")
+        }
+        guard account.provider == "s3" else { throw LibraryError("Unexpected account provider.") }
+        return account
     }
 
     static func login(_ provider: String, client: URL?, progress: ScanProgress, helper: URL? = connector) throws
@@ -135,7 +219,8 @@ struct LibraryCloud {
     // stored. Only the chosen remote is listed. Cancellation also stops a stalled pipe.
     private static func run(
         _ executable: URL, _ args: [String], environment: [String: String]?,
-        progress: ScanProgress, managed: Bool = false, consumer: (Data) throws -> Void
+        progress: ScanProgress, managed: Bool = false, stdin: Data? = nil,
+        consumer: (Data) throws -> Void
     ) throws {
         let process = Process()
         let pipe = Pipe()
@@ -145,8 +230,19 @@ struct LibraryCloud {
         if let environment { process.environment = environment }
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
+        var inPipe: Pipe?
+        if stdin != nil {
+            let p = Pipe()
+            inPipe = p
+            process.standardInput = p
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
         try process.run()
+        if let stdin, let inPipe {
+            try? inPipe.fileHandleForWriting.write(contentsOf: stdin)
+            try? inPipe.fileHandleForWriting.close()
+        }
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now() + 0.2, repeating: 0.2)
         timer.setEventHandler { if progress.isCancelled && process.isRunning { process.terminate() } }
@@ -167,10 +263,14 @@ struct LibraryCloud {
         if managed && process.terminationStatus != 0 {
             switch process.terminationStatus {
             case 2:
-                let hint =
-                    args.contains("drive")
-                    ? " If Google blocks the shared client, choose Use Google desktop client in Add Cloud."
-                    : " A work account may require administrator approval."
+                let hint: String
+                if args.contains("drive") {
+                    hint = " Check your Google OAuth client and test users in Add Cloud."
+                } else if args.contains("dropbox") {
+                    hint = " Check your Dropbox app key and redirect URI (http://127.0.0.1:53682/)."
+                } else {
+                    hint = " A work account may require administrator approval."
+                }
                 throw LibraryError("Sign-in was cancelled or could not finish. Try Add Cloud again." + hint)
             case 3:
                 throw LibraryError(
@@ -178,12 +278,27 @@ struct LibraryCloud {
             case 4:
                 throw LibraryError(
                     "Access to this drive is unavailable. Sign in again with Add Cloud. Your last inventory is intact.")
-            case 6: throw LibraryError("Choose the JSON file for a Google Desktop app OAuth client.")
+            case 6:
+                if args.contains("login-s3") {
+                    throw LibraryError("Check your S3 endpoint (HTTPS), bucket name, access key, and secret key.")
+                } else if args.contains("drive") {
+                    throw LibraryError("Configure a Google Desktop OAuth client ID & secret (or import its JSON) first.")
+                } else if args.contains("onedrive") {
+                    throw LibraryError("Configure your Microsoft Entra client ID first in Add Cloud.")
+                } else if args.contains("dropbox") {
+                    throw LibraryError("Configure your Dropbox app key first in Add Cloud.")
+                } else {
+                    throw LibraryError("Invalid or missing cloud client configuration.")
+                }
             case 8:
-                let hint =
-                    args.contains("drive")
-                    ? "Google rejected the client or access grant. If you haven’t imported your own client yet, choose Add Cloud → Use Google desktop client…; if you already have one, check your OAuth test users and try again."
-                    : "Sign-in was denied by Microsoft or your organization. Check account permissions or try again."
+                let hint: String
+                if args.contains("drive") {
+                    hint = "Google rejected the client or access grant. Check your OAuth client and test users, then try again."
+                } else if args.contains("dropbox") {
+                    hint = "Dropbox rejected the client or access grant. Verify http://127.0.0.1:53682/ is registered as a redirect URI."
+                } else {
+                    hint = "Sign-in was denied by Microsoft or your organization. Check account permissions or try again."
+                }
                 throw LibraryError(hint)
             default:
                 throw LibraryError(

@@ -1634,6 +1634,17 @@ private final class LibraryDraft: ObservableObject {
     @Published var validation = ""
     @Published var expanded = false
     @Published var includeSharedDrives = false
+    @Published var oauthClientID = ""
+    @Published var oauthClientSecret = ""
+    @Published var oauthTenant = ""
+    @Published var s3Endpoint = ""
+    @Published var s3Region = "us-east-1"
+    @Published var s3Bucket = ""
+    @Published var s3Prefix = ""
+    @Published var s3AccessKey = ""
+    @Published var s3SecretKey = ""
+    @Published var s3SessionToken = ""
+    @Published var s3PathStyle = false
 }
 
 private struct LibraryForm: View {
@@ -1827,6 +1838,138 @@ private struct LibraryForm: View {
                 }
             case .cloud(let accounts):
                 CloudPicker(accounts: accounts, model: model, scanner: scanner, draft: draft)
+            case .oauthClient(let provider):
+                let title: String = {
+                    switch provider {
+                    case "drive": return "Google Drive OAuth client"
+                    case "onedrive": return "OneDrive OAuth client"
+                    case "dropbox": return "Dropbox OAuth client"
+                    default: return "OAuth client"
+                    }
+                }()
+                let consoleURL: URL = {
+                    switch provider {
+                    case "drive": return URL(string: "https://console.cloud.google.com/apis/credentials")!
+                    case "onedrive": return URL(string: "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade")!
+                    default: return URL(string: "https://www.dropbox.com/developers/apps")!
+                    }
+                }()
+                Label(title, systemImage: "key.fill").font(.title2.weight(.semibold))
+                Text(provider == "drive"
+                     ? "Paste your Google Desktop OAuth client ID and secret (or import the downloaded JSON from Google Cloud Console). Saved encrypted in your vault."
+                     : provider == "onedrive"
+                        ? "Paste your Microsoft Entra Application (client) ID (Desktop/Mobile redirect: http://127.0.0.1:53682/). Saved encrypted in your vault."
+                        : "Paste your Dropbox App key (with files.metadata.read & account_info.read scopes and redirect URI http://127.0.0.1:53682/). Saved encrypted in your vault.")
+                    .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                    GridRow {
+                        Text(provider == "dropbox" ? "App key" : "Client ID")
+                        TextField(
+                            provider == "drive" ? "xxxx.apps.googleusercontent.com" : "Application / App key",
+                            text: $draft.oauthClientID)
+                    }
+                    GridRow {
+                        Text(provider == "drive" ? "Client secret" : "Secret (optional)")
+                        SecureField(provider == "drive" ? "Required for Google Desktop apps" : "Optional for PKCE public apps", text: $draft.oauthClientSecret)
+                    }
+                    if provider == "onedrive" {
+                        GridRow {
+                            Text("Tenant")
+                            TextField("common", text: $draft.oauthTenant)
+                        }
+                    }
+                }.textFieldStyle(.roundedBorder)
+                if provider == "drive" {
+                    Text("Note: In Google “Testing” mode, refresh tokens expire after 7 days. Publish the app (or use Internal on Google Workspace) to keep sign-ins persistent.")
+                        .font(.caption).foregroundStyle(Color(red: 0.68, green: 0.45, blue: 0.0))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 12) {
+                    Link("Open console", destination: consoleURL).font(.caption)
+                    if provider == "drive" {
+                        Button("Import JSON instead…") {
+                            dismiss()
+                            model.chooseGoogleClient()
+                        }.buttonStyle(.link).font(.caption)
+                    }
+                    if model.cloudClientStatus[provider]?.configured == true {
+                        Button("Clear saved", role: .destructive) {
+                            dismiss()
+                            model.clearOAuthClient(provider)
+                        }.buttonStyle(.link).font(.caption)
+                    }
+                }
+                HStack {
+                    cancel
+                    Spacer()
+                    let cid = draft.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let csec = draft.oauthClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let tenant = draft.oauthTenant.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Button("Save Client") {
+                        dismiss()
+                        model.saveOAuthClient(provider, clientID: cid, clientSecret: csec, tenant: tenant)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(cid.isEmpty || (provider == "drive" && csec.isEmpty))
+                }
+            case .connectS3:
+                Label("Connect S3-compatible bucket", systemImage: "externaldrive.connected.to.line.below").font(.title2.weight(.semibold))
+                Text("Read-only metadata inventory via SigV4 ListObjectsV2. Works with AWS S3, Cloudflare R2, Backblaze B2, Wasabi, and MinIO. No files are downloaded.")
+                    .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 9) {
+                    GridRow {
+                        Text("Endpoint")
+                        TextField("Blank for AWS S3, or https://<acct>.r2.cloudflarestorage.com", text: $draft.s3Endpoint)
+                    }
+                    GridRow {
+                        Text("Region")
+                        TextField("us-east-1 or auto", text: $draft.s3Region)
+                    }
+                    GridRow {
+                        Text("Bucket")
+                        TextField("my-archive", text: $draft.s3Bucket)
+                    }
+                    GridRow {
+                        Text("Prefix")
+                        TextField("Optional folder prefix", text: $draft.s3Prefix)
+                    }
+                    GridRow {
+                        Text("Access key")
+                        TextField("Read-only access key ID", text: $draft.s3AccessKey)
+                    }
+                    GridRow {
+                        Text("Secret key")
+                        SecureField("Stored encrypted in vault", text: $draft.s3SecretKey)
+                    }
+                    GridRow {
+                        Text("Session token")
+                        SecureField("Optional (STS)", text: $draft.s3SessionToken)
+                    }
+                }.textFieldStyle(.roundedBorder)
+                Toggle("Use path-style URLs (recommended for MinIO / custom endpoints)", isOn: $draft.s3PathStyle)
+                    .font(.caption)
+                HStack {
+                    cancel
+                    Spacer()
+                    let bucket = draft.s3Bucket.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let ak = draft.s3AccessKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let sk = draft.s3SecretKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Button("Connect Bucket") {
+                        let creds = LibraryCloud.S3Credentials(
+                            endpoint: draft.s3Endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
+                            region: draft.s3Region.trimmingCharacters(in: .whitespacesAndNewlines),
+                            bucket: bucket,
+                            prefix: draft.s3Prefix.trimmingCharacters(in: .whitespacesAndNewlines),
+                            access_key: ak,
+                            secret_key: sk,
+                            session_token: draft.s3SessionToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                            path_style: draft.s3PathStyle)
+                        dismiss()
+                        model.connectS3(creds)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(bucket.isEmpty || ak.isEmpty || sk.isEmpty)
+                }
             case .verify(let sources):
                 Label("Verify file contents", systemImage: "checkmark.seal").font(.title2.weight(.semibold))
                 Text(
@@ -1861,7 +2004,7 @@ private struct LibraryForm: View {
             case .pairPeer(let address, let name):
                 draft.pairAddress = address
                 draft.pairName = name
-            case .verify, .detail, .export, .unlock, .maintenance: break
+            case .verify, .detail, .export, .unlock, .maintenance, .oauthClient, .connectS3: break
             }
         }
     }
@@ -1935,35 +2078,48 @@ private struct CloudPicker: View {
     var body: some View {
         Label("Add a cloud account", systemImage: "cloud.fill").font(.title2.weight(.semibold))
         Text(
-            "Sign in through your browser. DiskLens will map the drive, list its files and open Inventory. Repeat to add another account."
+            "Direct metadata-only indexing with zero embedded rclone. Bring your own free OAuth client for Google Drive, OneDrive, or Dropbox — or connect any S3-compatible bucket with read-only keys."
         )
-        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
         VStack(spacing: 9) {
-            service(
-                "OneDrive", detail: "Personal or work · no extra setup · read access", symbol: "cloud.fill",
-                color: .blue, provider: "onedrive")
-            VStack(alignment: .leading, spacing: 6) {
-                service(
-                    "Google Drive", detail: "My Drive · metadata only (custom client recommended)",
-                    symbol: "triangle", color: .green, provider: "drive")
-                HStack(spacing: 12) {
-                    Button("Use Google desktop client…") {
-                        dismiss()
-                        model.chooseGoogleClient()
-                    }.buttonStyle(.link)
-                    Link("Setup guide", destination: URL(string: "https://rclone.org/drive/#making-your-own-client-id")!)
-                    Text("rclone is retiring its shared Google ID.").foregroundStyle(.secondary)
-                }.font(.caption).padding(.horizontal, 6)
-            }
+            oauthService(
+                "Google Drive",
+                detail: "My Drive & Shared Drives · incremental delta",
+                symbol: "triangle", color: .green, provider: "drive")
+            oauthService(
+                "OneDrive",
+                detail: "Personal or work · incremental delta",
+                symbol: "cloud.fill", color: .blue, provider: "onedrive")
+            oauthService(
+                "Dropbox",
+                detail: "Metadata only · cursor delta sync",
+                symbol: "shippingbox.fill", color: .indigo, provider: "dropbox")
+            Button {
+                dismiss()
+                model.sheet = .connectS3
+            } label: {
+                HStack(spacing: 13) {
+                    Image(systemName: "externaldrive.connected.to.line.below")
+                        .font(.title2.weight(.semibold)).foregroundStyle(.orange).frame(width: 32)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("S3 / R2 / B2 / MinIO").font(.headline)
+                        Text("Read-only access keys · no OAuth setup needed").font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("Connect").foregroundStyle(Color.accentColor)
+                    Image(systemName: "arrow.up.right").foregroundStyle(.secondary)
+                }.padding(12).background(RoundedRectangle(cornerRadius: 11).fill(Color.primary.opacity(0.045)))
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(LibraryCloud.connector == nil)
         }
         if LibraryCloud.connector == nil {
             Text("This build does not include the cloud connector. Open the packaged app to sign in.").foregroundStyle(
-                .orange
+                Color(red: 0.68, green: 0.45, blue: 0.0)
             ).fixedSize(horizontal: false, vertical: true)
         }
         Text(
-            "The built-in connector uses rclone for OAuth sign-in. You may see rclone on the consent screen. No files are downloaded."
-        ).foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
+            "Consent screens show your own app name (never rclone). No files are downloaded. For Google “Testing” mode, refresh tokens expire every 7 days unless published or Internal."
+        ).foregroundStyle(.secondary).font(.caption).fixedSize(horizontal: false, vertical: true)
         Divider()
         DisclosureGroup("Synced folders and existing connections", isExpanded: $draft.expanded) {
             VStack(alignment: .leading, spacing: 9) {
@@ -2009,22 +2165,49 @@ private struct CloudPicker: View {
             Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
         }
     }
-    private func service(_ title: String, detail: String, symbol: String, color: Color, provider: String) -> some View {
-        Button {
-            dismiss()
-            model.login(provider)
-        } label: {
-            HStack(spacing: 13) {
-                Image(systemName: symbol).font(.title2.weight(.semibold)).foregroundStyle(color).frame(width: 32)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.headline)
-                    Text(detail).font(.callout).foregroundStyle(.secondary)
+    private func oauthService(_ title: String, detail: String, symbol: String, color: Color, provider: String) -> some View {
+        let configured = model.cloudClientStatus[provider]?.configured == true
+        let hint = model.cloudClientStatus[provider]?.hint ?? ""
+        return VStack(alignment: .leading, spacing: 5) {
+            Button {
+                dismiss()
+                if configured {
+                    model.login(provider)
+                } else {
+                    model.sheet = .oauthClient(provider)
                 }
-                Spacer()
-                Text("Sign in").foregroundStyle(Color.accentColor)
-                Image(systemName: "arrow.up.right").foregroundStyle(.secondary)
-            }.padding(14).background(RoundedRectangle(cornerRadius: 11).fill(Color.primary.opacity(0.045)))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(LibraryCloud.connector == nil)
+            } label: {
+                HStack(spacing: 13) {
+                    Image(systemName: symbol).font(.title2.weight(.semibold)).foregroundStyle(color).frame(width: 32)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(title).font(.headline)
+                            if configured {
+                                Label("Client saved", systemImage: "checkmark.circle.fill")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(Color.green)
+                            }
+                        }
+                        Text(configured && !hint.isEmpty ? "\(detail) · \(hint)" : detail)
+                            .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                    Text(configured ? "Sign in" : "Set up").foregroundStyle(Color.accentColor)
+                    Image(systemName: "arrow.up.right").foregroundStyle(.secondary)
+                }.padding(12).background(RoundedRectangle(cornerRadius: 11).fill(Color.primary.opacity(0.045)))
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(LibraryCloud.connector == nil)
+            if configured {
+                HStack(spacing: 10) {
+                    Button("Configure client…") {
+                        dismiss()
+                        model.sheet = .oauthClient(provider)
+                    }.buttonStyle(.link)
+                    Button("Clear client", role: .destructive) {
+                        model.clearOAuthClient(provider)
+                    }.buttonStyle(.link)
+                }.font(.caption).padding(.horizontal, 6)
+            }
+        }
     }
 }
