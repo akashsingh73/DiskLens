@@ -1691,6 +1691,17 @@ private struct LibraryForm: View {
                     Text("Uses incremental delta sync on Google Drive. Toggling Shared Drives triggers a full refresh once.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
+                if !adding && ["drive", "onedrive", "dropbox"].contains(s.managedProvider ?? "") {
+                    HStack {
+                        Text("If changes look out of sync, reset the delta cursor to force a full listing.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Full Resync") {
+                            dismiss()
+                            model.fullResyncCloud(s)
+                        }.buttonStyle(.bordered).controlSize(.small)
+                    }
+                }
                 if adding {
                     Text("Indexing saves paths, sizes and dates locally. No file contents are copied.").font(.callout)
                 }

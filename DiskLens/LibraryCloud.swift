@@ -148,6 +148,12 @@ struct LibraryCloud {
         try run(helper, ["forget", s.identity], environment: nil, progress: progress, managed: true) { _ in }
     }
 
+    static func resetDelta(_ s: LibrarySource, progress: ScanProgress = ScanProgress(), helper: URL? = connector) throws {
+        guard s.managedProvider != nil else { return }
+        guard let helper else { throw LibraryError("This build is missing the DiskLens cloud connector.") }
+        try run(helper, ["reset-delta", s.identity], environment: nil, progress: progress, managed: true) { _ in }
+    }
+
     struct Remote: Decodable, Identifiable, Sendable {
         let name: String, type: String
         var id: String { name }

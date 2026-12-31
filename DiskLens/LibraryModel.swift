@@ -688,6 +688,15 @@ final class LibraryModel: ObservableObject {
         } done: {
         }
     }
+    func fullResyncCloud(_ s: LibrarySource) {
+        perform("Resetting sync cursor") { _, flag in
+            try LibraryCloud.resetDelta(s, progress: flag)
+        } done: { [self] _ in
+            message = "Sync cursor reset. Refreshing “\(s.name)”…"
+            index([s])
+        }
+    }
+
     func forget(_ s: LibrarySource) {
         perform("Removing saved index") { store, flag in
             try LibraryCloud.disconnect(s, progress: flag)
