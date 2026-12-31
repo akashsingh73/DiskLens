@@ -34,3 +34,5 @@ DerivedData/
 client_secret_*.json
 /Cloud/disklens-cloud
 /Cloud/disklens-cloud.exe
+/Peer/disklens-peer
+/Peer/disklens-peer.exe
