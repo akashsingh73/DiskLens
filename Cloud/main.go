@@ -205,6 +205,16 @@ func runWithStdin(ctx context.Context, args []string, in io.Reader, out io.Write
 			}
 			return 3
 		}
+		streamMode := false
+		includeShared := c.SharedDrives
+		for _, flag := range args[2:] {
+			switch flag {
+			case "--include-shared":
+				includeShared = true
+			case "--stream":
+				streamMode = true
+			}
+		}
 		client, tokenNow, err := session(ctx, c)
 		if err != nil {
 			return 4
@@ -219,9 +229,70 @@ func runWithStdin(ctx context.Context, args []string, in io.Reader, out io.Write
 			}
 			return nil
 		}
+		writeDeltaStream := func(mode string, items []item, deleted []string) error {
+			bw := bufio.NewWriterSize(out, 64*1024)
+			emitLine := func(v any) error {
+				raw, merr := json.Marshal(v)
+				if merr != nil {
+					return merr
+				}
+				raw = append(raw, '\n')
+				_, werr := bw.Write(raw)
+				return werr
+			}
+			if err := emitLine(map[string]any{"type": "meta", "mode": mode}); err != nil {
+				return err
+			}
+			count := 0
+			for _, it := range items {
+				if err := emitLine(map[string]any{"type": "item", "item": it}); err != nil {
+					return err
+				}
+				count++
+			}
+			for _, id := range deleted {
+				if err := emitLine(map[string]any{"type": "deleted", "id": id}); err != nil {
+					return err
+				}
+				count++
+			}
+			if err := emitLine(map[string]any{"type": "end", "count": count}); err != nil {
+				return err
+			}
+			return bw.Flush()
+		}
 		if c.Provider == "s3" {
 			if c.S3 == nil {
 				return 4
+			}
+			if streamMode {
+				bw := bufio.NewWriterSize(out, 64*1024)
+				emitLine := func(v any) error {
+					raw, merr := json.Marshal(v)
+					if merr != nil {
+						return merr
+					}
+					raw = append(raw, '\n')
+					_, werr := bw.Write(raw)
+					return werr
+				}
+				if err := emitLine(map[string]any{"type": "meta", "mode": "full"}); err != nil {
+					return 5
+				}
+				count := 0
+				if err := s3List(ctx, client, *c.S3, 0, func(row item) error {
+					count++
+					return emitLine(map[string]any{"type": "item", "item": row})
+				}); err != nil {
+					if errors.Is(err, errAuth) {
+						return 4
+					}
+					return 5
+				}
+				if err := emitLine(map[string]any{"type": "end", "count": count}); err != nil || bw.Flush() != nil {
+					return 5
+				}
+				return 0
 			}
 			var items []item
 			if err := s3List(ctx, client, *c.S3, 0, func(row item) error {
@@ -238,7 +309,6 @@ func runWithStdin(ctx context.Context, args []string, in io.Reader, out io.Write
 			}
 			return 0
 		}
-		includeShared := c.SharedDrives || (len(args) == 3 && args[2] == "--include-shared")
 		startDelta := c.DeltaToken
 		if c.Provider == "drive" && c.SharedDrives != includeShared {
 			startDelta = ""
@@ -271,7 +341,11 @@ func runWithStdin(ctx context.Context, args []string, in io.Reader, out io.Write
 		if err != nil {
 			return 5
 		}
-		if json.NewEncoder(out).Encode(batch) != nil {
+		if streamMode {
+			if writeDeltaStream(batch.Mode, batch.Items, batch.Deleted) != nil {
+				return 5
+			}
+		} else if json.NewEncoder(out).Encode(batch) != nil {
 			return 5
 		}
 		if cur := tokenNow(); cur != "" {

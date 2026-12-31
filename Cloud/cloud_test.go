@@ -504,6 +504,16 @@ func TestS3SigV4AndListObjectsV2(t *testing.T) {
 	if !errors.Is(derr, errIncomplete) {
 		t.Fatalf("expected errIncomplete for non-reset 409, got %v", derr)
 	}
+
+	// Streaming NDJSON delta mode (--stream) emits meta, item, and end lines in order.
+	out.Reset()
+	if code := runWithStdin(context.Background(), []string{"delta", acc.ID, "--stream"}, nil, &out, store); code != 0 {
+		t.Fatalf("delta --stream failed with code %d", code)
+	}
+	streamLines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(streamLines) < 3 || !strings.Contains(streamLines[0], `"type":"meta"`) || !strings.Contains(streamLines[len(streamLines)-1], `"type":"end"`) {
+		t.Fatalf("unexpected delta --stream output: %s", out.String())
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

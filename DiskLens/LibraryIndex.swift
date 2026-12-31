@@ -208,14 +208,40 @@ extension LibraryStore {
                 if source.managedProvider != nil {
                     let includeShared = source.managedProvider == "drive" && Prefs.cloudSharedDrives(for: source.id)
                     try db.exec("BEGIN")
-                    let outcome = try LibraryCloud.scanDelta(
-                        source, sink: sink, includeShared: includeShared, progress: progress)
-                    try db.exec("COMMIT")
-                    switch outcome {
-                    case .full:
+                    let mode: String
+                    do {
+                        mode = try LibraryCloud.scanDeltaStream(
+                            source, sink: sink, includeShared: includeShared, progress: progress,
+                            onDeltaItem: { r in
+                                if !r.original.isEmpty {
+                                    try db.write("DELETE FROM entries WHERE source=? AND original=?", [source.id, r.original])
+                                }
+                                try db.write(
+                                    """
+                                    INSERT OR REPLACE INTO entries(source,path,section,original,kind,size,disk,modified,stamp,multi,fresh,owner,hash,checked)
+                                    VALUES(?,?,?,?,?,?,?,?,?,?,1,1,NULL,NULL)
+                                    """,
+                                    [source.id, r.path, r.section, r.original, r.kind, r.size, r.disk, r.modified, r.stamp, r.multi])
+                            },
+                            onDeltaDeleted: { delID in
+                                try db.write("DELETE FROM entries WHERE source=? AND original=?", [source.id, delID])
+                            })
+                    } catch {
+                        try? db.exec("ROLLBACK")
+                        throw error
+                    }
+                    if mode == "delta" {
+                        try db.exec("CREATE TEMP TABLE IF NOT EXISTS target(id TEXT,volume TEXT,scanned INTEGER,gaps INTEGER)")
+                        try db.exec("DELETE FROM target")
+                        let now = Int64(Date().timeIntervalSince1970 * 1000)
+                        let stamp = max(source.scanned + 1, now)
+                        try db.write("UPDATE sources SET scanned=?,gaps=0 WHERE id=?", [stamp, source.id])
+                        try db.write("INSERT INTO target VALUES(?,?,?,0)", [source.id, source.volume, stamp])
+                        try db.script("summarize")
+                        try db.exec("COMMIT")
+                    } else {
+                        try db.exec("COMMIT")
                         try publish(source, into: db, gaps: 0, progress: progress)
-                    case .delta(let items, let deletedIDs):
-                        try applyCloudDelta(source, items: items, deletedIDs: deletedIDs, into: db, progress: progress)
                     }
                     return
                 }

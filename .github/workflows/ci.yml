@@ -18,7 +18,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26'
-          cache-dependency-path: ${{ matrix.dir }}/go.sum
+          cache: ${{ matrix.dir == 'Cloud' }}
+          cache-dependency-path: Cloud/go.sum
       - name: Test with race detector & vet
         working-directory: ${{ matrix.dir }}
         run: |
@@ -66,6 +67,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build qt6-base-dev libsqlite3-dev
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
       - uses: jurplel/install-qt-action@v4
         if: runner.os == 'Windows'
         with:

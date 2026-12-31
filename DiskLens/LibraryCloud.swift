@@ -335,6 +335,105 @@ struct LibraryCloud {
         let deleted: [String]?
     }
 
+    private struct StreamDeltaEvent: Decodable {
+        let type: String
+        let mode: String?
+        let item: Object?
+        let id: String?
+        let count: Int?
+    }
+
+    static func scanDeltaStream(
+        _ s: LibrarySource,
+        sink: LibrarySink,
+        includeShared: Bool,
+        progress: ScanProgress,
+        helper: URL? = connector,
+        onDeltaItem: (LibraryRecord) throws -> Void,
+        onDeltaDeleted: (String) throws -> Void
+    ) throws -> String {
+        guard s.managedProvider != nil else { throw LibraryError("Delta sync is only available for signed-in cloud accounts.") }
+        guard let helper else { throw LibraryError("This build is missing the DiskLens cloud connector.") }
+        var args = ["delta", s.identity, "--stream"]
+        if s.managedProvider == "drive" && includeShared {
+            args.append("--include-shared")
+        }
+        let decoder = JSONDecoder()
+        let iso = ISO8601DateFormatter()
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var pending = Data()
+        var mode = ""
+        var batch: [LibraryRecord] = []
+        var received = 0
+        var ended = false
+
+        func toRecord(_ item: Object) -> LibraryRecord? {
+            guard !item.Path.isEmpty, !item.Path.contains("\0") else { return nil }
+            let date = item.ModTime.flatMap { fractional.date(from: $0) ?? iso.date(from: $0) }
+            return LibraryRecord(
+                path: item.Path, original: item.ID ?? "", kind: item.IsDir ? 3 : 2,
+                size: item.IsDir ? 0 : max(0, item.Size), disk: 0,
+                modified: Int64(date?.timeIntervalSince1970 ?? 0),
+                stamp: item.ModTime ?? "", multi: 0)
+        }
+
+        func consumeLine(_ raw: Data) throws {
+            let trimmed = Data(raw.drop { $0 == 32 || $0 == 9 || $0 == 13 })
+            guard !trimmed.isEmpty else { return }
+            guard !ended else { throw LibraryError("Invalid cloud delta stream.") }
+            let ev = try decoder.decode(StreamDeltaEvent.self, from: trimmed)
+            switch ev.type {
+            case "meta":
+                mode = ev.mode ?? "full"
+            case "item":
+                guard let obj = ev.item else { return }
+                received += 1
+                guard let rec = toRecord(obj) else { return }
+                progress.add(files: rec.kind == 3 ? 0 : 1, folders: rec.kind == 3 ? 1 : 0, bytes: rec.size, currentPath: rec.path)
+                if mode == "delta" {
+                    try onDeltaItem(rec)
+                } else {
+                    batch.append(rec)
+                    if batch.count >= 512 {
+                        sink.flush(&batch, progress: progress)
+                        if let error = sink.failure { throw error }
+                    }
+                }
+            case "deleted":
+                received += 1
+                if let delID = ev.id, !delID.isEmpty, mode == "delta" {
+                    try onDeltaDeleted(delID)
+                }
+            case "end":
+                if let expected = ev.count, expected != received {
+                    throw LibraryError("Incomplete cloud delta stream. The previous index is unchanged.")
+                }
+                ended = true
+            default:
+                throw LibraryError("Unexpected event in cloud delta stream.")
+            }
+        }
+
+        try run(helper, args, environment: nil, progress: progress, managed: true) { chunk in
+            pending.append(chunk)
+            while let nl = pending.firstIndex(of: 10) {
+                try consumeLine(Data(pending[..<nl]))
+                pending.removeSubrange(...nl)
+            }
+            if pending.count > 8_388_608 { throw LibraryError("Unexpectedly large cloud record.") }
+        }
+        if !pending.isEmpty { try consumeLine(pending) }
+        guard ended, !mode.isEmpty else {
+            throw LibraryError("Incomplete cloud listing. The previous index is unchanged.")
+        }
+        if mode != "delta" {
+            sink.flush(&batch, progress: progress)
+            if let error = sink.failure { throw error }
+        }
+        return mode
+    }
+
     static func scanDelta(
         _ s: LibrarySource,
         sink: LibrarySink,

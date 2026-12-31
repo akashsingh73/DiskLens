@@ -304,6 +304,7 @@ final class AppModel: ObservableObject {
         // Everything that asks the disk happens on the scan's thread, the folder's name and size
         // included: on a disk that is busy or waking up, any of it can wait, and the window must not.
         DiskThreads.start { [weak self] in
+            guard let model = self else { return }
             let target = Self.resolve(requested)
             let path = target.path
             let name = target.displayName
@@ -312,7 +313,7 @@ final class AppModel: ObservableObject {
             Log.scan.info("Scan started: \(path, privacy: .public)")
             DispatchQueue.main.async {
                 // Before the tree is shown: that is queued after this.
-                MainActor.assumeIsolated { self?.resolved(path: path, name: name, expected: expected, access: access,
+                MainActor.assumeIsolated { model.resolved(path: path, name: name, expected: expected, access: access,
                                                           progress: progress) }
             }
             // The catalogue is optional to the live analysis. A full or unavailable
@@ -324,7 +325,7 @@ final class AppModel: ObservableObject {
             let outcome = ScanEngine.stream(path: path, displayName: name, topCount: topCount, progress: progress,
                                             showTree: { tree in
                 DispatchQueue.main.async {
-                    MainActor.assumeIsolated { self?.show(tree, progress: progress) }
+                    MainActor.assumeIsolated { model.show(tree, progress: progress) }
                 }
             }, deliver: { inbox.add($0) })
             progress.library = nil
@@ -340,7 +341,7 @@ final class AppModel: ObservableObject {
             } else { inventory = nil }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.finish(outcome, progress: progress, inbox: inbox, inventory: inventory)
+                    model.finish(outcome, progress: progress, inbox: inbox, inventory: inventory)
                 }
             }
         }
@@ -472,6 +473,7 @@ final class AppModel: ObservableObject {
         forwardStack = []
 
         DiskThreads.start { [weak self] in
+            guard let model = self else { return }
             do {
                 let report = try PeerHelper.streamScan(
                     peer: peer.id, shareID: share.id, top: topCount, progress: progress,
@@ -479,7 +481,7 @@ final class AppModel: ObservableObject {
                 ) { update in
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            guard let self, self.activeProgress === progress, self.liveScan === liveResult else { return }
+                            guard model.activeProgress === progress, model.liveScan === liveResult else { return }
                             let parts = update.path.split(separator: "/").map(String.init)
                             guard !parts.isEmpty else { return }
                             var parent = liveResult.root
@@ -523,40 +525,40 @@ final class AppModel: ObservableObject {
                                 ancestor.children.sort { $0.allocated > $1.allocated }
                                 cur = ancestor.parent
                             }
-                            self.version += 1
+                            model.version += 1
                         }
                     }
                 }
                 let scanResult = report.toScanResult(peer: peer)
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, self.activeProgress === progress else { return }
-                        self.pollTask?.cancel()
-                        self.pollTask = nil
-                        self.activeProgress = nil
-                        if let activity = self.scanActivity {
+                        guard model.activeProgress === progress else { return }
+                        model.pollTask?.cancel()
+                        model.pollTask = nil
+                        model.activeProgress = nil
+                        if let activity = model.scanActivity {
                             ProcessInfo.processInfo.endActivity(activity)
-                            self.scanActivity = nil
+                            model.scanActivity = nil
                         }
-                        self.isScanning = false
-                        self.inventoryState = nil
-                        self.install(scanResult)
-                        self.version += 1
+                        model.isScanning = false
+                        model.inventoryState = nil
+                        model.install(scanResult)
+                        model.version += 1
                     }
                 }
             } catch is CancellationError {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, self.activeProgress === progress else { return }
-                        self.finish(.cancelled, progress: progress, inbox: ScanInbox())
+                        guard model.activeProgress === progress else { return }
+                        model.finish(.cancelled, progress: progress, inbox: ScanInbox())
                     }
                 }
             } catch {
                 let msg = error.localizedDescription
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, self.activeProgress === progress else { return }
-                        self.finish(.failed(msg), progress: progress, inbox: ScanInbox())
+                        guard model.activeProgress === progress else { return }
+                        model.finish(.failed(msg), progress: progress, inbox: ScanInbox())
                     }
                 }
             }
