@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const dropboxAPI = "https://api.dropboxapi.com/2"
@@ -16,39 +18,64 @@ func dropboxPost(ctx context.Context, c *http.Client, endpoint string, body any,
 	if !strings.HasPrefix(endpoint, dropboxAPI+"/") {
 		return 0, errIncomplete
 	}
-	var reader io.Reader
+	var payload []byte
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
 			return 0, err
 		}
-		reader = bytes.NewReader(raw)
+		payload = raw
 	} else {
-		reader = bytes.NewReader([]byte("null"))
+		payload = []byte("null")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, reader)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		if into == nil {
-			return http.StatusOK, nil
+	for attempt := 0; attempt < 5; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return 0, err
 		}
-		return http.StatusOK, json.NewDecoder(resp.Body).Decode(into)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := c.Do(req)
+		if err != nil {
+			if isOAuthAuthError(err) {
+				return http.StatusUnauthorized, errAuth
+			}
+			return 0, err
+		}
+		if resp.StatusCode == http.StatusOK {
+			if into == nil {
+				resp.Body.Close()
+				return http.StatusOK, nil
+			}
+			err = json.NewDecoder(resp.Body).Decode(into)
+			resp.Body.Close()
+			return http.StatusOK, err
+		}
+		code := resp.StatusCode
+		if code == http.StatusUnauthorized || code == http.StatusForbidden {
+			resp.Body.Close()
+			return code, errAuth
+		}
+		if code == http.StatusConflict {
+			rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			if strings.Contains(strings.ToLower(string(rawErr)), "reset") {
+				return code, errDeltaReset
+			}
+			return code, errIncomplete
+		}
+		retryAfter, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+		resp.Body.Close()
+		if (code != http.StatusTooManyRequests && code < 500) || retryAfter > 90 || attempt == 4 {
+			return code, errIncomplete
+		}
+		delay := max(retryAfter, 1<<attempt)
+		select {
+		case <-time.After(time.Duration(delay) * time.Second):
+		case <-ctx.Done():
+			return code, ctx.Err()
+		}
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return resp.StatusCode, errAuth
-	}
-	if resp.StatusCode == http.StatusConflict {
-		return resp.StatusCode, errDeltaReset
-	}
-	return resp.StatusCode, errIncomplete
+	return 0, errIncomplete
 }
 
 func dropboxIdentify(ctx context.Context, c *http.Client) (account, error) {

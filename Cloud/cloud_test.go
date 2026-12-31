@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/zalando/go-keyring"
+	"golang.org/x/oauth2"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -454,6 +455,54 @@ func TestS3SigV4AndListObjectsV2(t *testing.T) {
 	}
 	if calls < 2 {
 		t.Fatalf("expected multi-page S3 listing, got %d calls", calls)
+	}
+
+	// Verify virtual folder emission & partial-prefix safety.
+	if got := stripS3Prefix("photos/a.jpg", "photo"); got != "photos/a.jpg" {
+		t.Fatalf("partial prefix stripped wrongly: %q", got)
+	}
+	if got := stripS3Prefix("photos/a.jpg", "photos"); got != "a.jpg" {
+		t.Fatalf("segment prefix not stripped: %q", got)
+	}
+	var emitted []item
+	_ = s3List(context.Background(), &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>2026/raw/img.dng</Key><Size>12</Size></Contents></ListBucketResult>`))}, nil
+	})}, s3Config{Endpoint: "https://s3.us-east-1.amazonaws.com", Region: "us-east-1", Bucket: "b", AccessKey: "k", SecretKey: "s"}, 0, func(it item) error {
+		emitted = append(emitted, it)
+		return nil
+	})
+	if len(emitted) != 3 || !emitted[0].IsDir || emitted[0].Path != "2026" || !emitted[1].IsDir || emitted[1].Path != "2026/raw" || emitted[2].IsDir {
+		t.Fatalf("expected 2 virtual dirs + 1 file, got %+v", emitted)
+	}
+
+	// Expired refresh token must map to errAuth (exit 4), not generic network error.
+	if !isOAuthAuthError(&oauth2.RetrieveError{ErrorCode: "invalid_grant"}) {
+		t.Fatal("RetrieveError should classify as auth error")
+	}
+
+	// reset-delta clears stored cursor without wiping the connection.
+	var stored connection
+	if err := store.load(acc.ID, &stored); err != nil {
+		t.Fatal(err)
+	}
+	stored.DeltaToken = "cur-123"
+	if err := store.save(acc.ID, stored); err != nil {
+		t.Fatal(err)
+	}
+	if code := runWithStdin(context.Background(), []string{"reset-delta", acc.ID}, nil, &out, store); code != 0 {
+		t.Fatalf("reset-delta failed with code %d", code)
+	}
+	var after connection
+	if err := store.load(acc.ID, &after); err != nil || after.DeltaToken != "" {
+		t.Fatalf("expected DeltaToken cleared, got %q err=%v", after.DeltaToken, err)
+	}
+
+	// Non-reset Dropbox 409 must return errIncomplete (not trigger full wipe/reset).
+	_, derr := dropboxPost(context.Background(), &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(strings.NewReader(`{"error_summary":"path/not_found/"}`))}, nil
+	})}, dropboxAPI+"/files/list_folder/continue", map[string]any{"cursor": "c"}, nil)
+	if !errors.Is(derr, errIncomplete) {
+		t.Fatalf("expected errIncomplete for non-reset 409, got %v", derr)
 	}
 }
 

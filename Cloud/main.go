@@ -168,6 +168,23 @@ func runWithStdin(ctx context.Context, args []string, in io.Reader, out io.Write
 		}
 		return 0
 
+	case "reset-delta":
+		if !validID.MatchString(key) {
+			return 7
+		}
+		var c connection
+		if err := store.load(key, &c); err != nil {
+			if os.IsNotExist(err) {
+				return 4
+			}
+			return 3
+		}
+		c.DeltaToken = ""
+		if err := store.save(key, c); err != nil {
+			return 3
+		}
+		return 0
+
 	case "forget":
 		if !validID.MatchString(key) {
 			return 7

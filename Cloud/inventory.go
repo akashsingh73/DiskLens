@@ -43,6 +43,9 @@ func getWithStatus(ctx context.Context, c *http.Client, address string, into any
 		}
 		resp, err := c.Do(req)
 		if err != nil {
+			if isOAuthAuthError(err) {
+				return http.StatusUnauthorized, errAuth
+			}
 			return 0, err
 		}
 		if resp.StatusCode == http.StatusOK {

@@ -120,7 +120,7 @@ func signS3Request(req *http.Request, cfg s3Config, now time.Time) {
 	dateStamp := now.UTC().Format("20060102")
 	payloadHash := sha256Hex("")
 
-	req.Header.Set("Host", req.URL.Host)
+	req.Host = req.URL.Host
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
 	req.Header.Set("X-Amz-Date", amzDate)
 	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
@@ -201,8 +201,22 @@ type listBucketV2Result struct {
 	} `xml:"Contents"`
 }
 
+func stripS3Prefix(key, prefix string) string {
+	if prefix == "" {
+		return key
+	}
+	if strings.HasSuffix(prefix, "/") {
+		return strings.TrimPrefix(key, prefix)
+	}
+	if strings.HasPrefix(key, prefix+"/") {
+		return strings.TrimPrefix(key, prefix+"/")
+	}
+	return key
+}
+
 func s3List(ctx context.Context, client *http.Client, cfg s3Config, maxPages int, emit func(item) error) error {
 	seen := map[string]bool{}
+	seenDirs := map[string]bool{}
 	token := ""
 	pages := 0
 	for {
@@ -245,14 +259,37 @@ func s3List(ctx context.Context, client *http.Client, cfg s3Config, maxPages int
 			if obj.Key == "" || strings.HasSuffix(obj.Key, "/") || strings.ContainsRune(obj.Key, 0) {
 				continue
 			}
-			rel := obj.Key
-			if cfg.Prefix != "" && strings.HasPrefix(rel, cfg.Prefix) {
-				trimmed := strings.TrimPrefix(strings.TrimPrefix(rel, cfg.Prefix), "/")
-				if trimmed != "" {
-					rel = trimmed
-				}
+			rel := stripS3Prefix(obj.Key, cfg.Prefix)
+			if rel == "" {
+				continue
 			}
 			if emit != nil {
+				// Emit virtual directory rows so Library Inventory can browse S3 prefixes folder-by-folder.
+				parts := strings.Split(rel, "/")
+				if len(parts) > 1 {
+					var cur strings.Builder
+					for i := 0; i < len(parts)-1; i++ {
+						if parts[i] == "" {
+							continue
+						}
+						if cur.Len() > 0 {
+							cur.WriteByte('/')
+						}
+						cur.WriteString(parts[i])
+						dirPath := cur.String()
+						if !seenDirs[dirPath] {
+							seenDirs[dirPath] = true
+							if err := emit(item{
+								ID:    "dir:" + dirPath,
+								Path:  dirPath,
+								Size:  0,
+								IsDir: true,
+							}); err != nil {
+								return err
+							}
+						}
+					}
+				}
 				if err := emit(item{
 					ID:      obj.Key,
 					Path:    rel,

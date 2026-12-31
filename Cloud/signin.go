@@ -205,6 +205,18 @@ func oauthConfigFor(provider string, app oauthApp, redirectURL string) (*oauth2.
 	}
 }
 
+func isOAuthAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "invalid_grant") || strings.Contains(msg, "oauth2: token expired")
+}
+
 func classifyAuthError(err error) int {
 	if err == nil {
 		return 0
