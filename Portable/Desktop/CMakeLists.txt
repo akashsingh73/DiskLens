@@ -82,6 +82,27 @@ endif()
 if(EXISTS "${cloud_dir}/NOTICES.txt")
     install(FILES "${cloud_dir}/NOTICES.txt" DESTINATION . RENAME Cloud-NOTICES.txt)
 endif()
+set(peer_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../Peer")
+set(DISKLENS_PEER_HELPER "$ENV{DISKLENS_PEER_HELPER}" CACHE FILEPATH "Prebuilt DiskLens peer helper")
+if(DISKLENS_PEER_HELPER)
+    install(PROGRAMS "${DISKLENS_PEER_HELPER}" DESTINATION . RENAME "disklens-peer${CMAKE_EXECUTABLE_SUFFIX}")
+elseif(GO_EXECUTABLE AND EXISTS "${peer_dir}/go.mod")
+    set(peer_helper "${CMAKE_CURRENT_BINARY_DIR}/peer/disklens-peer${CMAKE_EXECUTABLE_SUFFIX}")
+    file(GLOB peer_sources CONFIGURE_DEPENDS "${peer_dir}/*.go")
+    add_custom_command(OUTPUT "${peer_helper}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/peer"
+        COMMAND "${CMAKE_COMMAND}" -E env CGO_ENABLED=0 "${GO_EXECUTABLE}" build
+                -trimpath "-ldflags=-s -w" -o "${peer_helper}" .
+        WORKING_DIRECTORY "${peer_dir}"
+        DEPENDS ${peer_sources} "${peer_dir}/go.mod" VERBATIM)
+    add_custom_target(peer_connector DEPENDS "${peer_helper}")
+    add_dependencies(DiskLens peer_connector)
+    add_custom_command(TARGET DiskLens POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${peer_helper}" "$<TARGET_FILE_DIR:DiskLens>")
+    install(PROGRAMS "${peer_helper}" DESTINATION .)
+else()
+    message(STATUS "Peer sync requires Go or a prebuilt DISKLENS_PEER_HELPER")
+endif()
 install(FILES fonts/Inter-NOTICE.txt DESTINATION .)
 include(CTest)
 if(BUILD_TESTING)

@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		D12CABF06000000000000007 /* PeerSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12CACF06000000000000007 /* PeerSync.swift */; };
 		D12CABF06000000000000006 /* Library in Resources */ = {isa = PBXBuildFile; fileRef = D12CACF06000000000000006 /* Library */; };
 		D12CABF06000000000000005 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12CACF06000000000000005 /* LibraryView.swift */; };
 		D12CABF06000000000000004 /* LibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12CACF06000000000000004 /* LibraryModel.swift */; };
@@ -39,6 +40,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		D12CACF06000000000000007 /* PeerSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerSync.swift; sourceTree = "<group>"; };
 		D12CACF06000000000000006 /* Library */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Library; sourceTree = "<group>"; };
 		D12CACF06000000000000005 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
 		D12CACF06000000000000004 /* LibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModel.swift; sourceTree = "<group>"; };
@@ -103,6 +105,7 @@
 			isa = PBXGroup;
 			children = (
 				F6FAF301F2935475D436E970 /* AnalysisViews.swift */,
+				D12CACF06000000000000007 /* PeerSync.swift */,
 				D12CACF06000000000000005 /* LibraryView.swift */,
 				D12CACF06000000000000004 /* LibraryModel.swift */,
 				D12CACF06000000000000003 /* LibraryReports.swift */,
@@ -219,6 +222,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				8C42622FBEADB60CD341F7ED /* AnalysisViews.swift in Sources */,
+				D12CABF06000000000000007 /* PeerSync.swift in Sources */,
 				D12CABF06000000000000005 /* LibraryView.swift in Sources */,
 				D12CABF06000000000000004 /* LibraryModel.swift in Sources */,
 				D12CABF06000000000000003 /* LibraryReports.swift in Sources */,

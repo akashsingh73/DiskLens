@@ -8,6 +8,7 @@ enum LibraryPage: String, CaseIterable, Identifiable, Sendable {
     case duplicates = "Duplicates"
     case protection = "Protection"
     case compare = "Compare"
+    case peers = "Peers"
     case history = "History"
     var id: String { rawValue }
     var symbol: String {
@@ -18,6 +19,7 @@ enum LibraryPage: String, CaseIterable, Identifiable, Sendable {
         case .duplicates: "square.on.square"
         case .protection: "shield"
         case .compare: "arrow.left.arrow.right"
+        case .peers: "network"
         case .history: "clock.arrow.circlepath"
         }
     }

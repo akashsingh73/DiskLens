@@ -173,6 +173,11 @@ final class ScanResult: @unchecked Sendable {
     var statErrors = 0
     /// False while the scan is still running, and for a scan that was stopped before it finished.
     var isComplete = false
+    /// Set for live scans streamed from a paired remote DiskLens peer (strictly read-only).
+    var remotePeerID: String?
+    var remoteShareID: String?
+    var remotePeerName: String?
+    var isRemote: Bool { remotePeerID != nil }
 
     // For reading more of the tree later (cloud folders) the same way the scan did.
     let rootDevice: UInt64

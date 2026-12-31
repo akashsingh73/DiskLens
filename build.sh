@@ -67,6 +67,7 @@ cp DiskLens/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 mkdir -p "$APP/Contents/Resources/Library"
 cp Library/*.sql "$APP/Contents/Resources/Library/"
 bash Cloud/package-mac.sh "$APP" "$ARCH"
+bash Peer/package-mac.sh "$APP" "$ARCH"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -96,8 +97,12 @@ PLIST
 # Full Disk Access. Without one the app gets an ad-hoc signature: no setup and no account needed,
 # but macOS sees each build as a new app. Set DISKLENS_SIGN_IDENTITY to use another certificate name.
 SIGN_NAME="${DISKLENS_SIGN_IDENTITY:-DiskLens Local}"
-SIGN_HASH="$({ security find-identity -p codesigning 2>/dev/null || true; } \
-  | awk -v name="\"$SIGN_NAME\"" 'index($0, name) { print $2; exit }')"
+if [[ "$SIGN_NAME" == "-" ]]; then
+  SIGN_HASH=""
+else
+  SIGN_HASH="$({ security find-identity -p codesigning 2>/dev/null || true; } \
+    | awk -v name="\"$SIGN_NAME\"" 'index($0, name) { print $2; exit }')"
+fi
 STABLE_SIGNATURE=0
 if [[ -n "$SIGN_HASH" ]]; then
   if codesign --force --sign "$SIGN_HASH" "$APP"; then
@@ -117,7 +122,7 @@ TARGET="$APP"
 if [[ $INSTALL -eq 1 ]]; then
   # Replacing the app while it runs can crash the running copy, so quit it first.
   if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
-    echo "Quitting the running $APP_NAME…"
+    echo "Quitting the running ${APP_NAME}…"
     pkill -x "$APP_NAME" || true
     sleep 1
   fi

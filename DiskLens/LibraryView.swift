@@ -110,6 +110,8 @@ struct LibraryView: View {
                     ProgressView("Opening Library…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if model.query.page == .overview {
                     LibraryOverview(model: model, scanner: scanner)
+                } else if model.query.page == .peers {
+                    LibraryPeers(model: model, scanner: scanner)
                 } else if model.snapshot.sources.isEmpty {
                     welcome
                 } else {
@@ -308,9 +310,9 @@ struct LibraryView: View {
                 }
                 .disabled(model.busy || model.eligible.isEmpty)
             }
-            if let s = model.selection, model.query.page != .compare {
+            if let s = model.selection, model.query.page != .compare && model.query.page != .peers {
                 Picker("Report", selection: Binding(get: { model.query.page }, set: { model.show($0, source: s.id) })) {
-                    ForEach(LibraryPage.allCases.filter { $0 != .overview && $0 != .compare }) {
+                    ForEach(LibraryPage.allCases.filter { $0 != .overview && $0 != .compare && $0 != .peers }) {
                         Text($0.rawValue).tag($0)
                     }
                 }.pickerStyle(.segmented).labelsHidden()
@@ -1247,6 +1249,222 @@ private struct LibraryCompare: View {
     }
 }
 
+private struct LibraryPeers: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var scanner: AppModel
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Peers & Sync").font(.title.weight(.semibold))
+                        Text("Sync offline catalogues via a shared folder, or connect computers over Tailscale / LAN with mTLS.")
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        model.loadPeers()
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }.disabled(model.busy)
+                }
+
+                // Phase 1: Watch Folder Auto-Sync
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label("Watch Folder Auto-Sync", systemImage: "folder.badge.gearshape").font(.headline)
+                        Spacer()
+                        Toggle("Enabled", isOn: $model.syncEnabled).toggleStyle(.switch).labelsHidden()
+                    }
+                    Text("Auto-export local drives as .disklens snapshots and auto-import newer snapshots from Syncthing, iCloud Drive, Tailscale Drive, or SMB.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Text(model.syncFolder.isEmpty ? "No folder selected" : model.syncFolder)
+                            .font(.callout.monospaced())
+                            .foregroundStyle(model.syncFolder.isEmpty ? .secondary : .primary)
+                            .lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("Choose Folder…") { model.chooseSyncFolder() }.disabled(model.busy)
+                        Button("Sync Now") { model.syncWatchFolder() }
+                            .disabled(model.busy || model.syncFolder.isEmpty)
+                    }
+                    Toggle("Auto-export local sources after each scan", isOn: $model.syncAutoExport)
+                        .font(.callout)
+                    if !model.syncMessage.isEmpty {
+                        Text(model.syncMessage).font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(model.syncWarnings, id: \.self) { warning in
+                        Label(warning, systemImage: "exclamationmark.triangle")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                }.card(padding: 18)
+
+                // Phases 2 & 3: Tailnet discovery & paired computers
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label("Tailnet & Paired Computers", systemImage: "network").font(.headline)
+                        Spacer()
+                        Button("Pair Manually…") {
+                            model.sheet = .pairPeer(address: "", name: "")
+                        }.disabled(model.busy || PeerHelper.executable == nil)
+                    }
+                    if PeerHelper.executable == nil {
+                        Label("This build does not include disklens-peer. Rebuild with Go to enable peer sync and live remote scans.",
+                              systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(.orange)
+                    }
+                    if !model.peerNote.isEmpty {
+                        Text(model.peerNote).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if model.tailscale.available {
+                        let remotes = model.tailscale.peers.filter { !$0.is_self }
+                        if !remotes.isEmpty {
+                            Text("Tailscale peers").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                            ForEach(remotes) { peer in
+                                HStack(spacing: 10) {
+                                    Circle().fill(peer.online ? Color.green : Color.secondary)
+                                        .frame(width: 8, height: 8)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(peer.host_name.isEmpty ? peer.dns_name : peer.host_name).fontWeight(.medium)
+                                        Text("\(peer.dns_name.isEmpty ? peer.ip : peer.dns_name) · \(peer.os)")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("Pair…") {
+                                        model.sheet = .pairPeer(address: peer.dialAddress, name: peer.host_name)
+                                    }.disabled(model.busy || !peer.online || PeerHelper.executable == nil)
+                                }.padding(.vertical, 3)
+                            }
+                            Divider()
+                        }
+                    } else if let note = model.tailscale.note, !note.isEmpty {
+                        Text(note).font(.caption).foregroundStyle(.secondary)
+                    }
+
+                    if model.pairedPeers.isEmpty {
+                        Text("No paired computers yet. Pair over Tailscale or LAN with a one-time code to pull snapshots or run live read-only scans.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(model.pairedPeers) { peer in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "desktopcomputer").foregroundStyle(Color.accentColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(peer.name).fontWeight(.medium)
+                                        Text("\(peer.address) · \(peer.shortID)")
+                                            .font(.caption.monospaced()).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("Check Shares") { model.fetchRemoteSources(for: peer) }
+                                        .disabled(model.busy)
+                                    Button("Pull Snapshots") { model.pullFromPeer(peer) }
+                                        .disabled(model.busy)
+                                    Button("Unpair", role: .destructive) { model.unpairPeer(peer) }
+                                        .disabled(model.busy)
+                                }
+                                if let items = model.remoteSourcesByPeer[peer.id], !items.isEmpty {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        ForEach(items) { item in
+                                            HStack(spacing: 8) {
+                                                Image(systemName: item.kind == "share" ? "externaldrive.connected.to.line.below" : "shippingbox")
+                                                    .foregroundStyle(.secondary)
+                                                Text(item.name).lineLimit(1)
+                                                Text(item.kind == "share" ? "Live share" : "Snapshot")
+                                                    .font(.caption).foregroundStyle(.secondary)
+                                                Spacer()
+                                                if item.kind == "share" {
+                                                    Button("Scan Live") {
+                                                        scanner.scanRemote(peer: peer, share: item)
+                                                    }
+                                                    .buttonStyle(.borderedProminent).controlSize(.small)
+                                                    .disabled(scanner.isScanning)
+                                                }
+                                            }.padding(.leading, 26).padding(.vertical, 2)
+                                        }
+                                    }
+                                }
+                            }
+                            Divider()
+                        }
+                    }
+                }.card(padding: 18)
+
+                // Server: Share This Mac (Read-Only, off by default)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label("Share This Mac (Read-Only)", systemImage: "lock.shield").font(.headline)
+                        Spacer()
+                        Toggle(
+                            "Enable sharing",
+                            isOn: Binding(
+                                get: { model.peerServer.running },
+                                set: { model.togglePeerServer($0) })
+                        )
+                        .toggleStyle(.switch).labelsHidden()
+                        .disabled(PeerHelper.executable == nil)
+                    }
+                    Text("Off by default. Only folders you explicitly add below are exposed over mutual TLS (port 47821). Remote peers can never delete or modify files.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    if !model.peerServer.lastError.isEmpty {
+                        Text(model.peerServer.lastError).font(.caption).foregroundStyle(.red)
+                    }
+                    if let id = model.peerIdentity {
+                        HStack {
+                            Text("Fingerprint: \(String(id.fingerprint.prefix(24)))…")
+                                .font(.caption.monospaced()).foregroundStyle(.secondary)
+                            Button("Copy Full Fingerprint") { model.copy(id.fingerprint) }
+                                .buttonStyle(.link).font(.caption)
+                            Spacer()
+                            Button("Generate Pairing Code") { model.generatePairCode() }
+                                .disabled(model.busy || PeerHelper.executable == nil)
+                        }
+                    }
+                    if let code = model.activePairCode {
+                        HStack(spacing: 12) {
+                            Text(code.code)
+                                .font(.title2.weight(.semibold).monospaced())
+                                .padding(.horizontal, 12).padding(.vertical, 6)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.12)))
+                            Text("Single-use · expires \(Date(timeIntervalSince1970: Double(code.expires_at)).formatted(date: .omitted, time: .shortened))")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Copy") { model.copy(code.code) }.controlSize(.small)
+                        }
+                    }
+                    Divider()
+                    HStack {
+                        Text("Shared folders (\(model.localShares.count))").font(.subheadline.weight(.medium))
+                        Spacer()
+                        Button("Add Shared Folder…") { model.addLocalShare() }
+                            .disabled(model.busy || PeerHelper.executable == nil)
+                    }
+                    if model.localShares.isEmpty {
+                        Text("No folders shared yet.").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(model.localShares) { share in
+                            HStack {
+                                Image(systemName: "folder").foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(share.name).fontWeight(.medium)
+                                    Text(share.path).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer()
+                                Button("Remove", role: .destructive) { model.removeLocalShare(share) }
+                                    .buttonStyle(.link).disabled(model.busy)
+                            }
+                        }
+                    }
+                }.card(padding: 18)
+            }
+            .padding(26).frame(maxWidth: 1120)
+            .frame(maxWidth: .infinity)
+        }
+        .onAppear { model.loadPeers() }
+    }
+}
+
 private struct LibraryTimeline: View {
     @ObservedObject var model: LibraryModel
     var body: some View {
@@ -1294,6 +1512,9 @@ private final class LibraryDraft: ObservableObject {
     @Published var mode = 0
     @Published var folder = ""
     @Published var remote = ""
+    @Published var pairAddress = ""
+    @Published var pairCode = ""
+    @Published var pairName = ""
     @Published var validation = ""
     @Published var expanded = false
 }
@@ -1443,6 +1664,38 @@ private struct LibraryForm: View {
                     Spacer()
                     Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
                 }
+            case .pairPeer:
+                Label("Pair with computer", systemImage: "link").font(.title2.weight(.semibold))
+                Text("Enter the peer’s Tailscale / LAN address and the single-use pairing code shown on that computer.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                    GridRow {
+                        Text("Address")
+                        TextField("e.g. lenovo.tailnet.ts.net:47821", text: $draft.pairAddress)
+                    }
+                    GridRow {
+                        Text("Label")
+                        TextField("Optional display name", text: $draft.pairName)
+                    }
+                    GridRow {
+                        Text("Pairing code")
+                        TextField("XXXX-XXXX", text: $draft.pairCode).font(.body.monospaced())
+                    }
+                }.textFieldStyle(.roundedBorder)
+                HStack {
+                    cancel
+                    Spacer()
+                    Button("Pair") {
+                        let addr = draft.pairAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let code = draft.pairCode.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let name = draft.pairName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        dismiss()
+                        model.pairPeer(address: addr, code: code, name: name)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(draft.pairAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || draft.pairCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             case .cloud(let accounts):
                 CloudPicker(accounts: accounts, model: model, scanner: scanner, draft: draft)
             case .verify(let sources):
@@ -1474,6 +1727,9 @@ private struct LibraryForm: View {
             case .source(let s, _): draft.source = s
             case .project(let p): draft.project = p.project
             case .cloud(let accounts): draft.remote = accounts.remotes.first?.name ?? ""
+            case .pairPeer(let address, let name):
+                draft.pairAddress = address
+                draft.pairName = name
             case .verify, .detail, .export, .unlock, .maintenance: break
             }
         }

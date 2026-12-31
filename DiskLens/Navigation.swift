@@ -109,7 +109,15 @@ struct CommandBar: View {
 
             Spacer(minLength: 12)
 
-            if let root = model.result?.rootPath, !model.isScanning {
+            if model.result?.isRemote == true {
+                Label("Remote · Read-only", systemImage: "network")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    .fixedSize()
+                    .help("Streamed over mTLS from a paired DiskLens peer. File removal is disabled.")
+            } else if let root = model.result?.rootPath, !model.isScanning {
                 switch model.inventoryState {
                 case .failed(let reason):
                     Button { model.rescan() } label: {

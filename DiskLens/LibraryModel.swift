@@ -26,6 +26,27 @@ final class LibraryModel: ObservableObject {
     @Published var expanded = Set<String>()
     @Published var filter = ""
     @Published var searchRequested = 0
+    // Watch Folder Auto-Sync (Phase 1)
+    @Published var syncEnabled = Prefs.syncEnabledValue {
+        didSet { UserDefaults.standard.set(syncEnabled, forKey: Prefs.syncEnabled) }
+    }
+    @Published var syncFolder = Prefs.syncFolderValue {
+        didSet { UserDefaults.standard.set(syncFolder, forKey: Prefs.syncFolder) }
+    }
+    @Published var syncAutoExport = Prefs.syncAutoExportValue {
+        didSet { UserDefaults.standard.set(syncAutoExport, forKey: Prefs.syncAutoExport) }
+    }
+    @Published var syncMessage = ""
+    @Published var syncWarnings: [String] = []
+    // Tailnet / LAN Peers (Phases 2 & 3)
+    @Published var peerIdentity: PeerIdentity?
+    @Published var tailscale = TailscaleStatusInfo(available: false, note: nil, peers: [])
+    @Published var pairedPeers: [PairedPeerInfo] = []
+    @Published var localShares: [PeerShareInfo] = []
+    @Published var remoteSourcesByPeer: [String: [RemoteSourceInfo]] = [:]
+    @Published var activePairCode: PeerPairCodeInfo?
+    @Published var peerNote = ""
+    let peerServer = PeerServerController()
     private var active: ScanProgress?
     private var searchStop: ScanProgress?
     private var searchTask: Task<Void, Never>?
@@ -41,6 +62,7 @@ final class LibraryModel: ObservableObject {
         case export(LibrarySource)
         case unlock(URL)
         case maintenance
+        case pairPeer(address: String, name: String)
         var id: String {
             switch self {
             case .source(let source, _): source.id
@@ -51,6 +73,7 @@ final class LibraryModel: ObservableObject {
             case .export(let source): "export-" + source.id
             case .unlock(let url): "unlock-" + url.path
             case .maintenance: "maintenance"
+            case .pairPeer(let address, _): "pair-" + address
             }
         }
     }
@@ -75,6 +98,7 @@ final class LibraryModel: ObservableObject {
         snapshotRevision += 1
         searchStop?.cancel()
         searchTask?.cancel()
+        peerServer.stop()
         stop()
     }
 
@@ -290,6 +314,161 @@ final class LibraryModel: ObservableObject {
             health = result
             let delta = max(0, before - after)
             message = "Compacted catalogue (\(SizeFormat.bytes(before)) → \(SizeFormat.bytes(after)), reclaimed \(SizeFormat.bytes(delta)))."
+        }
+    }
+
+    // MARK: - Watch Folder Auto-Sync & Tailnet Peers
+
+    func chooseSyncFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose Sync Folder"
+        panel.message = "Choose a folder synced by Syncthing, iCloud Drive, Tailscale Drive, or SMB."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        syncFolder = url.path
+        syncEnabled = true
+        syncWatchFolder()
+    }
+
+    func syncWatchFolder(passphrase: String? = nil) {
+        let folderPath = syncFolder
+        guard !folderPath.isEmpty else {
+            syncMessage = "Choose a sync folder first."
+            return
+        }
+        let exportLocal = syncAutoExport
+        let folderURL = URL(fileURLWithPath: folderPath, isDirectory: true)
+        perform("Syncing watch folder") { store, flag in
+            try LibraryWatchSync.sync(
+                store: store, folder: folderURL, exportLocal: exportLocal,
+                passphrase: passphrase, progress: flag)
+        } done: { [self] result in
+            syncMessage = result.summary
+            syncWarnings = result.warnings
+            message = result.summary
+        }
+    }
+
+    func autoSyncWatchFolder() {
+        guard !busy, syncEnabled, !syncFolder.isEmpty else { return }
+        syncWatchFolder()
+    }
+
+    func loadPeers() {
+        Task { [weak self] in
+            let loaded = await DiskThreads.value {
+                let id = try? PeerHelper.initIdentity()
+                let ts = (try? PeerHelper.tailscaleStatus())
+                    ?? TailscaleStatusInfo(available: false, note: "Peer helper unavailable.", peers: [])
+                let peers = (try? PeerHelper.listPeers()) ?? []
+                let shares = (try? PeerHelper.listShares()) ?? []
+                return (id, ts, peers, shares)
+            }
+            guard let self, !self.closed else { return }
+            self.peerIdentity = loaded.0
+            self.tailscale = loaded.1
+            self.pairedPeers = loaded.2
+            self.localShares = loaded.3
+        }
+    }
+
+    func togglePeerServer(_ enabled: Bool) {
+        if enabled {
+            peerServer.start(snapshotDir: syncFolder)
+        } else {
+            peerServer.stop()
+        }
+    }
+
+    func addLocalShare() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Share Read-Only"
+        panel.message = "Select a folder or drive to expose read-only to paired peers."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let label = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+        perform("Adding shared folder", changesIndex: false) { _, _ in
+            try PeerHelper.addShare(name: label, path: url.path)
+        } done: { [self] _ in
+            peerNote = "Shared “\(label)” read-only."
+            loadPeers()
+        }
+    }
+
+    func removeLocalShare(_ share: PeerShareInfo) {
+        perform("Removing shared folder", changesIndex: false) { _, _ in
+            try PeerHelper.removeShare(id: share.id)
+        } done: { [self] _ in
+            peerNote = "Stopped sharing “\(share.name)”."
+            loadPeers()
+        }
+    }
+
+    func generatePairCode() {
+        perform("Creating pairing code", changesIndex: false) { _, _ in
+            try PeerHelper.createPairCode()
+        } done: { [self] code in
+            activePairCode = code
+            peerNote = "Share this one-time code with the other computer (expires in 5 minutes)."
+        }
+    }
+
+    func pairPeer(address: String, code: String, name: String) {
+        perform("Pairing with \(address)", changesIndex: false) { _, _ in
+            try PeerHelper.pair(address: address, code: code, name: name)
+        } done: { [self] peer in
+            peerNote = "Paired with \(peer.name)."
+            loadPeers()
+            fetchRemoteSources(for: peer)
+        }
+    }
+
+    func unpairPeer(_ peer: PairedPeerInfo) {
+        perform("Unpairing \(peer.name)", changesIndex: false) { _, _ in
+            try PeerHelper.unpair(id: peer.id)
+        } done: { [self] _ in
+            remoteSourcesByPeer.removeValue(forKey: peer.id)
+            peerNote = "Unpaired \(peer.name)."
+            loadPeers()
+        }
+    }
+
+    func fetchRemoteSources(for peer: PairedPeerInfo) {
+        perform("Checking \(peer.name)", changesIndex: false) { _, _ in
+            try PeerHelper.remoteSources(peer: peer.id)
+        } done: { [self] list in
+            remoteSourcesByPeer[peer.id] = list
+            peerNote = "\(peer.name): \(list.count) shared item(s)."
+        }
+    }
+
+    func pullFromPeer(_ peer: PairedPeerInfo) {
+        perform("Pulling snapshots from \(peer.name)") { store, flag in
+            let temp = FileManager.default.temporaryDirectory.appendingPathComponent("disklens-pull-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: temp) }
+            let files = try PeerHelper.pullSnapshots(peer: peer.id, into: temp)
+            var imported = 0
+            for file in files {
+                if flag.isCancelled { throw CancellationError() }
+                do {
+                    try store.importIndex(file, progress: flag)
+                    imported += 1
+                } catch {
+                    if !error.localizedDescription.contains("already current")
+                        && !error.localizedDescription.contains("This source is local") {
+                        throw error
+                    }
+                }
+            }
+            return (files.count, imported)
+        } done: { [self] fetched, imported in
+            peerNote = "Pulled \(fetched) snapshot(s) from \(peer.name) (\(imported) new/updated)."
+            message = peerNote
         }
     }
 

@@ -383,8 +383,113 @@ final class AppModel: ObservableObject {
     }
 
     func rescan() {
+        if let current = result, current.isRemote,
+           let peerID = current.remotePeerID,
+           let shareID = current.remoteShareID {
+            let peer = library.pairedPeers.first(where: { $0.id == peerID })
+                ?? PairedPeerInfo(id: peerID, name: current.remotePeerName ?? "Remote", address: "", added_at: 0)
+            let share = RemoteSourceInfo(
+                id: shareID,
+                name: current.root.name,
+                kind: "share",
+                size: nil,
+                modified: nil)
+            scanRemote(peer: peer, share: share)
+            return
+        }
         guard let path = result?.rootPath else { return }
         scan(path: path)
+    }
+
+    /// Streams a live read-only scan from a paired DiskLens peer over Tailscale / LAN (mTLS).
+    func scanRemote(
+        peer: PairedPeerInfo,
+        share: RemoteSourceInfo,
+        dataDir: String? = nil,
+        helper: URL? = PeerHelper.executable
+    ) {
+        guard !isScanning else { return }
+        guard !trashBusy else {
+            NSSound.beep()
+            return
+        }
+        workspace = .scanner
+        stopReadingCloud()
+        readCloudWhenStopped = false
+        let progress = ScanProgress()
+        let started = Date()
+        let topCount = Prefs.topFilesCountValue
+        search.scanStarted()
+        activeProgress = progress
+        activeInbox = nil
+        liveScan = nil
+        inventoryState = nil
+        isScanning = true
+        scanningName = "\(peer.name) · \(share.name)"
+        status.snapshot = ScanProgress.Snapshot()
+        status.elapsed = 0
+        status.expected = nil
+        status.stalled = false
+        showingError = false
+        placeToKeep = nil
+        scanActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Scanning a remote peer")
+
+        pollTask?.cancel()
+        pollTask = Task { @MainActor [weak self] in
+            var lastChange = Date()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard let self, self.activeProgress === progress else { return }
+                let snapshot = progress.read()
+                let before = self.status.snapshot
+                if snapshot.files != before.files || snapshot.folders != before.folders {
+                    lastChange = Date()
+                }
+                self.status.stalled = Date().timeIntervalSince(lastChange) > Self.stallAfter
+                self.status.snapshot = snapshot
+                self.status.elapsed = Date().timeIntervalSince(started)
+            }
+        }
+
+        DiskThreads.start { [weak self] in
+            do {
+                let report = try PeerHelper.streamScan(
+                    peer: peer.id, shareID: share.id, top: topCount, progress: progress,
+                    dataDir: dataDir, helper: helper)
+                let scanResult = report.toScanResult(peer: peer)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.activeProgress === progress else { return }
+                        self.pollTask?.cancel()
+                        self.pollTask = nil
+                        self.activeProgress = nil
+                        if let activity = self.scanActivity {
+                            ProcessInfo.processInfo.endActivity(activity)
+                            self.scanActivity = nil
+                        }
+                        self.isScanning = false
+                        self.inventoryState = nil
+                        self.install(scanResult)
+                        self.version += 1
+                    }
+                }
+            } catch is CancellationError {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.activeProgress === progress else { return }
+                        self.finish(.cancelled, progress: progress, inbox: ScanInbox())
+                    }
+                }
+            } catch {
+                let msg = error.localizedDescription
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.activeProgress === progress else { return }
+                        self.finish(.failed(msg), progress: progress, inbox: ScanInbox())
+                    }
+                }
+            }
+        }
     }
 
     /// Stops the scan. The window lets go of it at once, without waiting for its threads: on a disk
@@ -416,6 +521,9 @@ final class AppModel: ObservableObject {
                                       : "Inventory updated for \(scanningName)."
             library.refresh()
             NotificationCenter.default.post(name: LibraryModel.didChange, object: library)
+            if Prefs.syncEnabledValue && Prefs.syncAutoExportValue && !Prefs.syncFolderValue.isEmpty {
+                library.autoSyncWatchFolder()
+            }
         }
         guard progress === activeProgress else { return }
         pollTask?.cancel()
@@ -937,6 +1045,12 @@ final class AppModel: ObservableObject {
         guard !isReadingTree else { return explainWaitForScan(deleting: deleting) }
         guard !trashBusy, let scan = result else {
             NSSound.beep()
+            return
+        }
+        guard !scan.isRemote else {
+            errorTitle = "Read-only remote scan"
+            errorText = "Scans streamed from a paired peer are strictly read-only and cannot move or delete files."
+            showingError = true
             return
         }
         // Only the scan's own folders, and nothing twice: what is inside a folder goes with it.
