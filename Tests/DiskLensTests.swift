@@ -368,9 +368,7 @@ struct DiskLensTests {
                  "…each with the same totals as one alone")
         c.expect(Date().timeIntervalSince(crowdStarted) < 20, "…in reasonable time")
         let answered = ResultSlots<Bool>(count: 1)
-        DispatchQueue.global().async {
-            Task { @MainActor in answered.set(0, await DiskThreads.value { true }) }
-        }
+        Task { @MainActor in answered.set(0, await DiskThreads.value { true }) }
         c.expect(runMainLoop(upTo: 15) { answered.all() == [true] }, "work for the disk runs while the task threads are stuck")
         try? stalled.fileHandleForWriting.close()
 
